@@ -1995,7 +1995,7 @@ def test_load_blocks_sinkholed_requests_without_losing_the_page(
     monkeypatch.setattr(socket, "getaddrinfo", sinkhole)
     browser = _FakeBrowser(
         paused_events=[
-            _request_paused("https://sinkhole.example/", resource_type=kind)
+            _request_paused("https://sinkhole.example/", resource_type=kind),
         ],
     )
     if kind == network.ResourceType.DOCUMENT:

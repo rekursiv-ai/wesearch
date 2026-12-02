@@ -776,7 +776,8 @@ def test_browser_surfaces_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ToolError, match="ValueError: Unknown tab"):
         asyncio.run(
             server.mcp.call_tool(
-                "web_browser", {"action": "inspect", "tab_id": "gone"}
+                "web_browser",
+                {"action": "inspect", "tab_id": "gone"},
             ),
         )
 
