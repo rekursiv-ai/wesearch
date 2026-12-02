@@ -143,9 +143,7 @@ def _searxng_files(
         return FileResult(
             url=_text(item, "url"),
             title=clean_text(_text(item, "title")),
-            snippet=clean_text(
-                _text(item, "abstract") or _text(item, "content"),
-            ),
+            snippet=clean_text(_text(item, "abstract") or _text(item, "content")),
             filename=_text(item, "filename"),
             size=_text(item, "size"),
             mimetype=_text(item, "mimetype"),
@@ -164,9 +162,7 @@ def _strings(item: dict[str, object], key: str) -> tuple[str, ...]:
     )
 
 
-def _searxng_it(
-    item: dict[str, object],
-) -> PackageResult | CodeResult | SearchResult:
+def _searxng_it(item: dict[str, object]) -> PackageResult | CodeResult | SearchResult:
     """Dispatch an ``it`` item by ``template`` to its package/code/web reader."""
     template = _text(item, "template")
     if template == "packages.html":
@@ -216,10 +212,7 @@ def _searxng_paper(item: dict[str, object]) -> PaperResult:
     # a leading digit (a bare "," would crash int()), caps the run at 24 chars
     # (int() rejects >4300 digits), and refuses a longer run rather than reading
     # its prefix as a count.
-    cites = re.match(
-        r"^\s*(\d[\d,]{0,23})(?![\d,])",
-        _text(item, "comments"),
-    )
+    cites = re.match(r"^\s*(\d[\d,]{0,23})(?![\d,])", _text(item, "comments"))
     return PaperResult(
         url=_text(item, "url"),
         title=clean_text(_text(item, "title")),

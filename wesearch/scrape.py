@@ -33,9 +33,7 @@ else:
     bs4 = lazy_import("bs4")  # 39ms.
 
 
-__all__ = [
-    "get_element_content",
-]
+__all__ = ["get_element_content"]
 
 
 def get_element_content(html: str, selector: str) -> str | None:

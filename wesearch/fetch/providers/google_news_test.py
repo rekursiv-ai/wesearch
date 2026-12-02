@@ -86,9 +86,7 @@ class TestFetch:
 
     def test_rewrite_preserves_query_and_fragment(self) -> None:
         assert (
-            google_news._rewrite(
-                "https://news.google.com/home/?hl=en#top",
-            )
+            google_news._rewrite("https://news.google.com/home/?hl=en#top")
             == "https://news.google.com/rss?hl=en#top"
         )
 

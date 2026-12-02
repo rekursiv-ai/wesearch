@@ -319,10 +319,7 @@ def test_searxng_public_request_decodes_and_caps(
 ) -> None:
     monkeypatch.setenv("SEARXNG_URL", "https://search.example/")
     payload = b'{"results": [{"title": " t ", "content": " c "}, {"title": "u"}]}'
-    with patch(
-        "wesearch.search.searxng.fetch",
-        return_value=payload,
-    ) as fetch_mock:
+    with patch("wesearch.search.searxng.fetch", return_value=payload) as fetch_mock:
         results = searxng("q", 1, categories="general")
     assert results == [SearchResult(url="", title="t", snippet="c")]
     assert fetch_mock.call_args.args[0] == (
@@ -425,29 +422,21 @@ def test_non_json_description_caps_each_body_at_200_characters() -> None:
 
 
 def test_files_parser_falls_back_to_content_and_decodes_counts() -> None:
-    result = _searxng_files(
-        {"template": "torrent.html", "seed": 2, "leech": 3},
-    )
+    result = _searxng_files({"template": "torrent.html", "seed": 2, "leech": 3})
     assert isinstance(result, TorrentResult)
     assert result.seed == 2
     assert result.leech == 3
-    invalid = _searxng_files(
-        {"template": "torrent.html", "seed": "2", "leech": "3"},
-    )
+    invalid = _searxng_files({"template": "torrent.html", "seed": "2", "leech": "3"})
     assert isinstance(invalid, TorrentResult)
     assert invalid.seed is None
     assert invalid.leech is None
-    file_result = _searxng_files(
-        {"template": "file.html", "content": " fallback "},
-    )
+    file_result = _searxng_files({"template": "file.html", "content": " fallback "})
     assert isinstance(file_result, FileResult)
     assert file_result.snippet == "fallback"
 
 
 def test_paper_parser_preserves_url_and_filters_typed_collections() -> None:
-    result = _searxng_paper(
-        {"url": "u", "authors": ["A", 1], "tags": ["t", 2]},
-    )
+    result = _searxng_paper({"url": "u", "authors": ["A", 1], "tags": ["t", 2]})
     assert result.url == "u"
     assert result.authors == ("A",)
     assert result.tags == ("t",)
@@ -502,22 +491,13 @@ def test_searxng_reports_decode_and_json_errors(
 ) -> None:
     monkeypatch.setenv("SEARXNG_URL", "https://search.example")
     with (
-        patch(
-            "wesearch.search.searxng.fetch",
-            return_value=b"\xff",
-        ),
+        patch("wesearch.search.searxng.fetch", return_value=b"\xff"),
         pytest.raises(SearchError, match=r"^searxng returned undecodable bytes:"),
     ):
         searxng("q")
     with (
-        patch(
-            "wesearch.search.searxng.fetch",
-            return_value=b"not json",
-        ),
-        pytest.raises(
-            SearchError,
-            match=r"^searxng returned a body that is not JSON:",
-        ),
+        patch("wesearch.search.searxng.fetch", return_value=b"not json"),
+        pytest.raises(SearchError, match=r"^searxng returned a body that is not JSON:"),
     ):
         searxng("q")
 

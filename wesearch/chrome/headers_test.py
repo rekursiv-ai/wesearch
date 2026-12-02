@@ -55,10 +55,7 @@ class TestChromeClientHints:
             "sec-ch-ua-model": '"K"',
             "sec-ch-ua-bitness": '""',
             "sec-ch-ua-wow64": "?0",
-            "sec-ch-ua-full-version-list": chrome_brands(
-                131,
-                full_version="131.0.0.0",
-            ),
+            "sec-ch-ua-full-version-list": chrome_brands(131, full_version="131.0.0.0"),
         }
 
     def test_full_version_flows_into_full_version_list(self) -> None:
@@ -281,11 +278,7 @@ class TestImpersonateVersionPlatform:
         }
 
     def test_navigation_headers_are_exact_for_get(self) -> None:
-        headers = chrome_navigation_headers(
-            major=146,
-            platform="macOS",
-            http2=True,
-        )
+        headers = chrome_navigation_headers(major=146, platform="macOS", http2=True)
         assert list(headers) == [
             "sec-ch-ua",
             "sec-ch-ua-mobile",

@@ -132,10 +132,7 @@ def _main_frame_navigated() -> page.FrameNavigated:
         gated_api_features=[],
         parent_id=None,
     )
-    return page.FrameNavigated(
-        frame=frame,
-        type_=page.NavigationType.NAVIGATION,
-    )
+    return page.FrameNavigated(frame=frame, type_=page.NavigationType.NAVIGATION)
 
 
 # The tab's target id; ``_load`` records only page responses for this frame.
@@ -288,9 +285,7 @@ class _FakeTab:
                 payload.get("params"),
                 dict[str, object],
                 default=dict[str, object](),
-            ).get(
-                "requestId",
-            ),
+            ).get("requestId"),
             str,
             default="",
         )
@@ -460,12 +455,7 @@ class _StubPool:
         self._browser = browser
         self.requested: list[tuple[Path, bool]] = []
 
-    async def browser(
-        self,
-        profile_dir: Path,
-        *,
-        headless: bool,
-    ) -> _FakeBrowser:
+    async def browser(self, profile_dir: Path, *, headless: bool) -> _FakeBrowser:
         self.requested.append((profile_dir, headless))
         return self._browser
 
@@ -598,10 +588,7 @@ def test_fetch_zendriver_reports_landed_cookies_like_a_response() -> None:
     assert seen == [(200, {"set-cookie": "SID=1"}, "https://b.example/landing")]
 
 
-@pytest.mark.parametrize(
-    ("method", "body"),
-    [("POST", b""), ("GET", b"x")],
-)
+@pytest.mark.parametrize(("method", "body"), [("POST", b""), ("GET", b"x")])
 def test_fetch_zendriver_refuses_what_a_navigation_cannot_send(
     method: str,
     body: bytes,
@@ -1010,9 +997,7 @@ async def test_load_waits_for_a_script_to_fill_a_shell(
     assert sleeps == [0.01, 0.01]
 
 
-def _poll_clock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[list[float], list[float]]:
+def _poll_clock(monkeypatch: pytest.MonkeyPatch) -> tuple[list[float], list[float]]:
     """Advance polling time while retaining real event-loop scheduling."""
     loop = asyncio.get_running_loop()
     clock = [loop.time()]
@@ -1749,9 +1734,7 @@ class TestBrowserHonorsPrivateHostsPerHop:
                 payload.get("params"),
                 dict[str, object],
                 default=dict[str, object](),
-            ).get(
-                "headers",
-            ),
+            ).get("headers"),
             list[object],
             default=list[object](),
         )
@@ -1933,14 +1916,7 @@ class TestBrowserHonorsPrivateHostsPerHop:
         tab = self._run(_FakeBrowser())
         assert tab.wire_commands[0] == {
             "method": "Fetch.enable",
-            "params": {
-                "patterns": [
-                    {
-                        "requestStage": "Request",
-                        "urlPattern": "*",
-                    },
-                ],
-            },
+            "params": {"patterns": [{"requestStage": "Request", "urlPattern": "*"}]},
         }
 
 
@@ -2019,7 +1995,7 @@ def test_load_blocks_sinkholed_requests_without_losing_the_page(
     monkeypatch.setattr(socket, "getaddrinfo", sinkhole)
     browser = _FakeBrowser(
         paused_events=[
-            _request_paused("https://sinkhole.example/", resource_type=kind),
+            _request_paused("https://sinkhole.example/", resource_type=kind)
         ],
     )
     if kind == network.ResourceType.DOCUMENT:
@@ -3716,11 +3692,7 @@ def test_shared_chrome_launches_detached_when_no_chrome_answers(
     monkeypatch.setattr(zendriver, "_port_answers", answers)
     monkeypatch.setattr(zendriver, "_launched", [])
     monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
-    monkeypatch.setattr(
-        zendriver,
-        "chrome_binary",
-        lambda: "/native/chrome",
-    )
+    monkeypatch.setattr(zendriver, "chrome_binary", lambda: "/native/chrome")
     monkeypatch.setattr(os, "geteuid", lambda: uid)
 
     assert (
@@ -4081,11 +4053,7 @@ def test_devtools_port_validates_namespace_owner_and_profile(
     )
     expected = 4242 if owner == "host-123" and not profile_suffix else None
     assert (
-        zendriver._devtools_port(
-            profile,
-            proc_root=tmp_path / "proc",
-            platform="linux",
-        )
+        zendriver._devtools_port(profile, proc_root=tmp_path / "proc", platform="linux")
         == expected
     )
 
@@ -4180,11 +4148,7 @@ def test_devtools_port_reports_a_failed_macos_ps(
     profile = tmp_path / "profile"
     profile.mkdir()
     (profile / "SingletonLock").symlink_to("host-123")
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _failed_ps,
-    )
+    monkeypatch.setattr(subprocess, "run", _failed_ps)
     assert (
         zendriver._devtools_port(
             profile,
@@ -4732,12 +4696,7 @@ def test_close_chrome_reports_a_stuck_port(monkeypatch: pytest.MonkeyPatch) -> N
     assert sleeps == [0.05]
 
 
-def _page(
-    target_id: str,
-    url: str,
-    *,
-    opener: str | None = None,
-) -> target.TargetInfo:
+def _page(target_id: str, url: str, *, opener: str | None = None) -> target.TargetInfo:
     """Build the target info Chrome reports for one page."""
     return target.TargetInfo(
         target_id=target.TargetID(target_id),

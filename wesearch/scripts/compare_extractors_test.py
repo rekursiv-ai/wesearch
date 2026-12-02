@@ -179,9 +179,7 @@ def test_main_scores_cached_page_and_writes_table(
     ):
         score.return_value = (1, list[compare_extractors.Score]())
         assert (
-            compare_extractors.main(
-                ["--cache-dir", str(tmp_path), "--url", page.url],
-            )
+            compare_extractors.main(["--cache-dir", str(tmp_path), "--url", page.url])
             == 0
         )
     score.assert_called_once()
@@ -235,11 +233,7 @@ def test_cached_html_reads_cache_without_fetch(tmp_path: Path) -> None:
 
 def test_cached_html_fetches_and_writes_bytes(tmp_path: Path) -> None:
     page = compare_extractors.Page(url="https://example.com")
-    with patch.object(
-        compare_extractors,
-        "fetch",
-        return_value=b"fresh",
-    ) as fetch:
+    with patch.object(compare_extractors, "fetch", return_value=b"fresh") as fetch:
         assert (
             compare_extractors.cached_html(page, cache_dir=tmp_path, refresh=True)
             == "fresh"
@@ -316,9 +310,7 @@ def test_gram_distortion_uses_f1_not_one_sided_score() -> None:
     assert compare_extractors._gram_distortion(
         reference,
         "one two three four five",
-    ) == pytest.approx(
-        1 - 2 * 1 * (1 / 2) / (1 + 1 / 2),
-    )
+    ) == pytest.approx(1 - 2 * 1 * (1 / 2) / (1 + 1 / 2))
 
 
 def test_page_label_handles_double_slashes_in_path() -> None:
@@ -346,11 +338,7 @@ def test_parse_args_description_is_docstring_after_shebang(
     seen: list[str | None] = []
     real_init = argparse.ArgumentParser.__init__
 
-    def init(
-        self: argparse.ArgumentParser,
-        *,
-        description: str | None = None,
-    ) -> None:
+    def init(self: argparse.ArgumentParser, *, description: str | None = None) -> None:
         seen.append(description)
         real_init(self, description=description)
 
@@ -400,9 +388,7 @@ def test_cached_html_forwards_url_and_request_and_replaces_invalid_bytes(
     monkeypatch.setattr(compare_extractors, "fetch", fake_fetch)
     assert compare_extractors.cached_html(page, cache_dir=cache_dir) == "\ufffd"
     assert calls[0][0] == page.url
-    assert calls[0][1] == RequestParams(
-        policy=PolicyParams(transport="zendriver"),
-    )
+    assert calls[0][1] == RequestParams(policy=PolicyParams(transport="zendriver"))
     assert cache_dir.joinpath(f"{page.slug}.html").read_bytes() == b"\xff"
 
 

@@ -432,10 +432,7 @@ class TestConnections:
         self,
         session: FetchSession,
     ) -> None:
-        with _serve(
-            _response(302, b"", [("Location", "/next")]),
-            _response(),
-        ):
+        with _serve(_response(302, b"", [("Location", "/next")]), _response()):
             fetch_curl("https://example.com/start", session=session)
         assert len(session.curl) == 1
 

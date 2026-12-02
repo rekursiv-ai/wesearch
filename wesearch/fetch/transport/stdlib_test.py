@@ -93,16 +93,10 @@ def test_a_public_only_request_dials_the_pin_and_names_the_host_first(
     fetch = fetch_stdlib if defaults else partial(fetch_stdlib, connect_timeout_sec=2.5)
     with (
         patch("wesearch.fetch.transport.stdlib.pinned_host", return_value=pin),
-        patch(
-            "wesearch.fetch.transport.stdlib._connect",
-            return_value=conn,
-        ) as opened,
+        patch("wesearch.fetch.transport.stdlib._connect", return_value=conn) as opened,
     ):
         assert (
-            fetch(
-                f"{scheme}://example.com:{port}/p?q=1",
-                headers={"Accept": "*/*"},
-            )
+            fetch(f"{scheme}://example.com:{port}/p?q=1", headers={"Accept": "*/*"})
             == b"ok"
         )
     opened.assert_called_once_with(
@@ -137,14 +131,8 @@ def test_a_post_forwards_its_body_headers_and_navigation_policy(
         }
     conn = _Conn(_response())
     with (
-        patch(
-            "wesearch.fetch.transport.stdlib._connect",
-            return_value=conn,
-        ) as opened,
-        patch(
-            "wesearch.fetch.transport.stdlib.chrome_platform",
-            return_value="macOS",
-        ),
+        patch("wesearch.fetch.transport.stdlib._connect", return_value=conn) as opened,
+        patch("wesearch.fetch.transport.stdlib.chrome_platform", return_value="macOS"),
         patch(
             "wesearch.fetch.transport.stdlib.newest_chrome_major",
             return_value=151,
@@ -231,9 +219,7 @@ def test_a_compressed_success_is_decoded() -> None:
 
 
 def test_a_cross_host_redirect_reopens_and_re_pins() -> None:
-    first = _Conn(
-        _response(302, b"", [("Location", "https://other.example/next?x=1")]),
-    )
+    first = _Conn(_response(302, b"", [("Location", "https://other.example/next?x=1")]))
     second = _Conn(_response(body=b"final"))
     pin = Mock(
         side_effect=[
@@ -320,9 +306,7 @@ def test_a_redirect_budget_returns_the_body_without_another_connection(
     assert opened.call_count == redirects + 1
     assert (
         response.call_args_list
-        == [
-            call(302, {"location": "/next"}, "https://example.com/start"),
-        ]
+        == [call(302, {"location": "/next"}, "https://example.com/start")]
         + [call(302, {"location": "/next"}, "https://example.com/next")] * redirects
     )
     assert redirect.call_args_list == [call("https://example.com/next")] * redirects
@@ -339,10 +323,7 @@ def test_a_redirect_refusal_escapes_after_the_connection_closes() -> None:
         raise refused
 
     with (
-        patch(
-            "wesearch.fetch.transport.stdlib._connect",
-            return_value=conn,
-        ) as opened,
+        patch("wesearch.fetch.transport.stdlib._connect", return_value=conn) as opened,
         pytest.raises(ValueError, match="refused") as error,
     ):
         fetch_stdlib(
@@ -472,11 +453,7 @@ def test_an_error_status_raises_a_fetch_error_with_the_body(status: int) -> None
 
 def test_an_error_body_is_decompressed_before_it_is_reported() -> None:
     conn = _Conn(
-        _response(
-            429,
-            gzip.compress(b"slow down"),
-            [("Content-Encoding", "gzip")],
-        ),
+        _response(429, gzip.compress(b"slow down"), [("Content-Encoding", "gzip")]),
     )
     with (
         patch("wesearch.fetch.transport.stdlib._connect", return_value=conn),

@@ -20,10 +20,7 @@ _CWD: Final[Path] = Path(__file__).resolve().parent
 logger = logging.getLogger(__name__)
 
 
-__all__ = [
-    "remember_zendriver_domain",
-    "zendriver_domains",
-]
+__all__ = ["remember_zendriver_domain", "zendriver_domains"]
 
 
 def zendriver_domains(
@@ -90,11 +87,7 @@ def remember_zendriver_domain(
         else path
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    file_descriptor = os.open(
-        target,
-        os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
-        0o600,
-    )
+    file_descriptor = os.open(target, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(file_descriptor, fcntl.LOCK_EX)
         # An undecodable list is replaced whole, or one bad byte blocks every write.

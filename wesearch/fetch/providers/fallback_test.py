@@ -119,9 +119,7 @@ class TestFallback:
                 policy=PolicyParams(),
             ) == (b"# md", True)
 
-    def test_a_browser_that_will_not_start_surfaces_when_the_proxy_fails(
-        self,
-    ) -> None:
+    def test_a_browser_that_will_not_start_surfaces_when_the_proxy_fails(self) -> None:
         primary = BrowserUnavailableError("Could not launch Chrome.")
         with (
             patch.object(fallback, "fetch", side_effect=primary),

@@ -53,11 +53,7 @@ else:
     zendriver = lazy_import("wesearch.fetch.transport.zendriver")  # 62ms.
 
 
-__all__ = [
-    "egress_ip",
-    "fetch",
-    "resolve_transport",
-]
+__all__ = ["egress_ip", "fetch", "resolve_transport"]
 
 logger = logging.getLogger(__name__)
 
@@ -357,10 +353,7 @@ def _send(
     if stored or content.cookies:
         # In any case: "cookie" beside "Cookie" sends two headers, a bot tell.
         # Later pairs win: the profile, then the caller's header, then ``cookies=``.
-        written = cookie_header(
-            {k: v for k, v in headers.items() if v is not None},
-            {},
-        )
+        written = cookie_header({k: v for k, v in headers.items() if v is not None}, {})
         # pragma: no mutate[case-insensitive] start -- Cookie matching in `cookie_header` ignores case.
         under_caller = {"Cookie": f"{cookie_header({}, stored)}; {written}"}
         # pragma: no mutate end

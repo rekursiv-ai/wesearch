@@ -22,11 +22,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from wesearch.paper.errors import PaperError
 from wesearch.paper.fuse import fuse
-from wesearch.paper.providers import (
-    openalex,
-    s2,
-    searxng,
-)
+from wesearch.paper.providers import openalex, s2, searxng
 from wesearch.paper.types import PaperRecord
 
 
@@ -34,11 +30,7 @@ if TYPE_CHECKING:
     from wesearch.fetch import FetchSession, Transport
 
 
-__all__ = [
-    "SearchResult",
-    "Source",
-    "search",
-]
+__all__ = ["SearchResult", "Source", "search"]
 
 Source = Literal["s2", "openalex", "searxng", "fused"]
 
@@ -204,10 +196,7 @@ def _s2_search(
     session: FetchSession | None = None,
 ) -> tuple[list[PaperRecord], int, bool]:
     """Query Semantic Scholar; return ``(records, total, complete)``."""
-    params: dict[str, str | int] = {
-        "query": query,
-        "fields": s2.S2_PAPER_FIELDS_STR,
-    }
+    params: dict[str, str | int] = {"query": query, "fields": s2.S2_PAPER_FIELDS_STR}
     year_spec = _s2_year_param(year_from, year_to)
     if year_spec is not None:
         params["year"] = year_spec

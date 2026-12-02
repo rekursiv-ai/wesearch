@@ -24,21 +24,13 @@ from wesearch.fetch import (
     Transport,
     fetch,
 )
-from wesearch.paper.errors import (
-    BackendError,
-    NotFoundError,
-    translate_http_error,
-)
+from wesearch.paper.errors import BackendError, NotFoundError, translate_http_error
 from wesearch.paper.paginate import Cursor, Page, paginate
 from wesearch.paper.types import IdType, PaperRecord
 from wesearch.types.errors import FetchError
 
 
-__all__ = [
-    "citations",
-    "references",
-    "search",
-]
+__all__ = ["citations", "references", "search"]
 
 
 def search(

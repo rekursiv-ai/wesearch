@@ -17,10 +17,7 @@ from treekle import MutablePlainTree, from_plain
 
 from wesearch.paper.errors import PaperError
 from wesearch.paper.ids import s2_wire_id
-from wesearch.paper.providers import (
-    openalex,
-    s2,
-)
+from wesearch.paper.providers import openalex, s2
 from wesearch.paper.types import PaperRecord
 
 

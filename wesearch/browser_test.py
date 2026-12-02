@@ -432,11 +432,7 @@ def test_tabs_without_target_metadata_keep_their_identity(
     pool, session = driver
     pool.chrome.tabs[0].target = None
     assert api.browser("tabs", session=session).tabs == (
-        api.BrowserTab(
-            tab_id="existing",
-            url="https://example.com/account",
-            title="",
-        ),
+        api.BrowserTab(tab_id="existing", url="https://example.com/account", title=""),
     )
 
 

@@ -152,11 +152,7 @@ class TestDownload:
 
     def test_arxiv_fails_then_open_access(self) -> None:
         # arXiv GET returns non-PDF (rejected); the supplied OA URL then wins.
-        with patch.object(
-            fetch,
-            "fetch",
-            side_effect=[_HTML, _PDF],
-        ):
+        with patch.object(fetch, "fetch", side_effect=[_HTML, _PDF]):
             body, source = fetch.download(
                 "arxiv",
                 "1706.03762",
@@ -171,11 +167,7 @@ class TestDownload:
         s2_get = MagicMock(return_value={"openAccessPdf": {"url": "http://oa/pdf"}})
         with (
             patch.object(s2, "get", s2_get),
-            patch.object(
-                fetch,
-                "fetch",
-                side_effect=[_HTML, _PDF],
-            ),
+            patch.object(fetch, "fetch", side_effect=[_HTML, _PDF]),
         ):
             body, source = fetch.download("arxiv", "1706.03762")
         assert source == "open_access"
@@ -338,11 +330,7 @@ def test_fetch_open_access_uses_kind_and_canonical() -> None:
 
 def test_download_pdf_defaults_and_minimum_boundary() -> None:
     body = b"%PDF-" + b"0" * 123
-    with patch.object(
-        fetch,
-        "fetch",
-        return_value=body,
-    ) as fetch_call:
+    with patch.object(fetch, "fetch", return_value=body) as fetch_call:
         assert fetch._download_pdf("https://x/pdf") == body
     request = cast(RequestParams, fetch_call.call_args.kwargs["request"])
     assert request.retry.retries == 2
@@ -355,11 +343,7 @@ def test_download_pdf_defaults_and_minimum_boundary() -> None:
 
 
 def test_download_pdf_uses_exact_retry_and_timeout() -> None:
-    with patch.object(
-        fetch,
-        "fetch",
-        return_value=_PDF,
-    ) as fetch_call:
+    with patch.object(fetch, "fetch", return_value=_PDF) as fetch_call:
         assert (
             fetch._download_pdf(
                 "https://x/pdf",
@@ -421,9 +405,7 @@ def test_download_open_serves_arxiv_then_open_access() -> None:
 
 
 def test_download_open_discovers_an_open_access_copy() -> None:
-    paper: dict[str, MutablePlainTree] = {
-        "openAccessPdf": {"url": "https://oa/pdf"},
-    }
+    paper: dict[str, MutablePlainTree] = {"openAccessPdf": {"url": "https://oa/pdf"}}
     with (
         patch.object(s2, "get", return_value=paper),
         patch.object(fetch, "fetch", return_value=_PDF),

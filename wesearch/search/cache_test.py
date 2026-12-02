@@ -142,10 +142,7 @@ def test_a_write_prunes_expired_entries_and_idle_locks() -> None:
     assert "recent.lock" in survivors
 
 
-@pytest.mark.parametrize(
-    ("lock_ttl_sec", "lock_age"),
-    [(4.0, 4.0), (None, 86_400.0)],
-)
+@pytest.mark.parametrize(("lock_ttl_sec", "lock_age"), [(4.0, 4.0), (None, 86_400.0)])
 def test_prune_keeps_entries_until_their_ttl_is_exceeded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

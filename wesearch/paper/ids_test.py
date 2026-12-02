@@ -5,12 +5,7 @@ from __future__ import annotations
 import pytest
 
 from wesearch.paper.errors import InvalidIdError
-from wesearch.paper.ids import (
-    id_slug,
-    looks_like_paper_id,
-    normalize_id,
-    s2_wire_id,
-)
+from wesearch.paper.ids import id_slug, looks_like_paper_id, normalize_id, s2_wire_id
 
 
 class TestNormalizeId:

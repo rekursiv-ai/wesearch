@@ -143,10 +143,7 @@ def format_author_block(rec: AuthorRecord) -> str:
       formatted: One line per present field (author_id, name, aliases, ...).
 
     """
-    lines: list[str] = [
-        f"author_id: {rec.author_id}",
-        f"name: {rec.name}",
-    ]
+    lines: list[str] = [f"author_id: {rec.author_id}", f"name: {rec.name}"]
     if rec.aliases:
         lines.append(f"aliases: {', '.join(rec.aliases)}")
     if rec.affiliations:

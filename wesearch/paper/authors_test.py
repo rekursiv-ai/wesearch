@@ -51,10 +51,7 @@ class TestAuthors:
         assert batch.call_args.kwargs == {"endpoint": "author", "session": None}
 
     def test_search_authors_requests_exact_path_and_params(self) -> None:
-        payload: dict[str, MutablePlainTree] = {
-            "total": 0,
-            "data": [],
-        }
+        payload: dict[str, MutablePlainTree] = {"total": 0, "data": []}
         with patch.object(s2, "get", return_value=payload) as get:
             search_authors("Ada", limit=None)
         assert get.call_args.args == (

@@ -22,11 +22,7 @@ from wesearch.fetch import (
     RetryParams,
 )
 from wesearch.fetch.common import merge_headers
-from wesearch.fetch.fetch import (
-    _send,
-    egress_ip,
-    resolve_transport,
-)
+from wesearch.fetch.fetch import _send, egress_ip, resolve_transport
 from wesearch.fetch.gate import gated
 from wesearch.fetch.session import default_session
 from wesearch.fetch.transport import transport_routing, zendriver
@@ -363,38 +359,24 @@ class TestEgressIp:
 
         with patch("wesearch.fetch.fetch.fetch", side_effect=v6_cascade):
             assert egress_ip(session, ipv6=True) == "2606:4700:4700::1111"
-        assert seen_v6 == [
-            "https://ipv6.icanhazip.com",
-            "https://api64.ipify.org",
-        ]
+        assert seen_v6 == ["https://ipv6.icanhazip.com", "https://api64.ipify.org"]
         assert session.egress == "203.0.113.7"
 
         empty = FetchSession()
-        with patch(
-            "wesearch.fetch.fetch.fetch",
-            side_effect=[b"::::", b"ff:"],
-        ):
+        with patch("wesearch.fetch.fetch.fetch", side_effect=[b"::::", b"ff:"]):
             assert egress_ip(empty, ipv6=True) == ""
         assert empty.egress == ""
         assert empty.egress_retry_at == 0.0
 
     def test_egress_roll_closes_only_stale_curl_connections(self) -> None:
-        early, old, current, browsers = (
-            _Counted(),
-            _Counted(),
-            _Counted(),
-            _Counted(),
-        )
+        early, old, current, browsers = (_Counted(), _Counted(), _Counted(), _Counted())
         curl: dict[CurlKey, Closable] = {
             ("", "a.example", None, 443): early,
             ("203.0.113.9", "a.example", None, 443): old,
             ("203.0.113.10", "a.example", None, 443): current,
         }
         session = FetchSession(egress="203.0.113.9", browsers=browsers, curl=curl)
-        with patch(
-            "wesearch.fetch.fetch.fetch",
-            return_value=b"203.0.113.10",
-        ):
+        with patch("wesearch.fetch.fetch.fetch", return_value=b"203.0.113.10"):
             assert egress_ip(session, refresh=True) == "203.0.113.10"
             assert egress_ip(session, refresh=True) == "203.0.113.10"
         assert (early.closes, old.closes, current.closes, browsers.shutdowns) == (
@@ -519,11 +501,7 @@ class TestProfileAndFallbackOrchestration:
                 "remember_zendriver_domain",
                 side_effect=domains.add,
             ) as remember,
-            patch.object(
-                zendriver,
-                "fetch_zendriver",
-                return_value=b"rendered",
-            ) as via,
+            patch.object(zendriver, "fetch_zendriver", return_value=b"rendered") as via,
         ):
             first = fetch.fetch(
                 "https://walled.example/",
@@ -579,10 +557,7 @@ class TestProfileAndFallbackOrchestration:
         browser: bytes | PuzzleChallengeError,
     ) -> None:
         with (
-            patch(
-                "wesearch.fetch.fetch.fetch_curl",
-                side_effect=[outcome],
-            ) as curl_leg,
+            patch("wesearch.fetch.fetch.fetch_curl", side_effect=[outcome]) as curl_leg,
             patch.object(transport_routing, "remember_zendriver_domain") as remember,
             patch.object(zendriver, "fetch_zendriver", side_effect=[browser]) as via,
             pytest.raises(PuzzleChallengeError, match="human required")
@@ -650,12 +625,7 @@ class TestProfileAndFallbackOrchestration:
                 b"rendered",
                 (True, False),
             ),
-            (
-                "https:///x",
-                CloudflareChallengeError(),
-                b"rendered",
-                (True, False),
-            ),
+            ("https:///x", CloudflareChallengeError(), b"rendered", (True, False)),
         ],
     )
     def test_unmarked_block_and_hostless_fallback_rules(
@@ -715,10 +685,7 @@ class TestProfileAndFallbackOrchestration:
             (b"<html><body>tiny</body></html>", _REDIRECT_STUB),
         ):
             with (
-                patch(
-                    "wesearch.fetch.fetch.fetch_curl",
-                    return_value=_REDIRECT_STUB,
-                ),
+                patch("wesearch.fetch.fetch.fetch_curl", return_value=_REDIRECT_STUB),
                 patch.object(
                     zendriver,
                     "fetch_zendriver",
@@ -1226,10 +1193,7 @@ class _Counted:
 
 def _sent_headers(mock: Mock, index: int = 0) -> dict[str, str]:
     """Return the headers of a recorded transport call, ``None`` values dropped."""
-    headers = cast(
-        dict[str, str | None],
-        mock.call_args_list[index].kwargs["headers"],
-    )
+    headers = cast(dict[str, str | None], mock.call_args_list[index].kwargs["headers"])
     return {k: v for k, v in headers.items() if v is not None}
 
 
@@ -1244,11 +1208,7 @@ def _rolling_egress(new: str) -> Callable[..., str]:
     return egress
 
 
-def _reports(
-    status: int,
-    headers: Mapping[str, str],
-    url: str,
-) -> Callable[..., bytes]:
+def _reports(status: int, headers: Mapping[str, str], url: str) -> Callable[..., bytes]:
     """Return a transport stand-in that reports one response and returns ``ok``."""
 
     def transport(*_args: object, **kwargs: object) -> bytes:

@@ -4,11 +4,7 @@ from __future__ import annotations
 
 from bs4 import BeautifulSoup
 
-from wesearch.search.types import (
-    ImageResult,
-    clean_text,
-    strip_scripts,
-)
+from wesearch.search.types import ImageResult, clean_text, strip_scripts
 
 
 def test_clean_text_collapses_whitespace_and_prepunctuation_spaces() -> None:

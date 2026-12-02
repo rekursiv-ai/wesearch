@@ -232,10 +232,7 @@ class TestDriveChrome:
         with (
             patch("subprocess.Popen", return_value=chrome.process) as run,
             patch("os.killpg"),
-            patch(
-                "wesearch.chrome.capture.chrome_binary",
-                return_value="chrome",
-            ),
+            patch("wesearch.chrome.capture.chrome_binary", return_value="chrome"),
         ):
             assert drive_chrome(
                 "https://example.test/",

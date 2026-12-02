@@ -13,14 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import (
-    Final,
-    Literal,
-    TypeAlias,
-    cast,
-    final,
-    override,
-)
+from typing import Final, Literal, TypeAlias, cast, final, override
 
 import math
 import random
@@ -129,9 +122,7 @@ class ContentParams:
     params: dict[str, str | int] = field(default_factory=dict[str, str | int])
     data: dict[str, str] | None = None
     json: PlainTree | NoBody = NO_BODY
-    headers: Mapping[str, str | None] = field(
-        default_factory=dict[str, str | None],
-    )
+    headers: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
     cookies: dict[str, str] = field(default_factory=dict[str, str])
     raw_headers: bool = False
 

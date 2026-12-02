@@ -21,12 +21,7 @@ if TYPE_CHECKING:
     from wesearch.fetch import FetchSession
 
 
-__all__ = [
-    "AuthorSearchResult",
-    "author_metadata",
-    "author_papers",
-    "search_authors",
-]
+__all__ = ["AuthorSearchResult", "author_metadata", "author_papers", "search_authors"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

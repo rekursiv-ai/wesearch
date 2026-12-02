@@ -79,10 +79,7 @@ def _patch_searxng_fetch(
 ) -> Generator[MagicMock | AsyncMock]:
     body = json.dumps(payload).encode()
     with (
-        patch.dict(
-            os.environ,
-            {"SEARXNG_URL": "https://search.example.test/"},
-        ),
+        patch.dict(os.environ, {"SEARXNG_URL": "https://search.example.test/"}),
         _patch_fetch(module="searxng", return_value=body) as mock,
     ):
         yield mock
@@ -151,10 +148,7 @@ class TestSearchDispatch:
         num_results: int,
     ) -> None:
         session = FetchSession()
-        with patch(
-            f"wesearch.search.search.{backend}",
-            return_value=[],
-        ) as provider:
+        with patch(f"wesearch.search.search.{backend}", return_value=[]) as provider:
             assert (
                 search(
                     "cats",
@@ -191,10 +185,7 @@ class TestSearchDispatch:
 
 
 class TestSearchSearxng:
-    def test_requires_env_url(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
+    def test_requires_env_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("SEARXNG_URL", raising=False)
         # SearchError, not the RuntimeError it inherits: asserting the base
         # class passes even if the specific type regresses away.
@@ -224,11 +215,7 @@ class TestSearchSearxng:
     def test_num_results_caps(self) -> None:
         payload = {
             "results": [
-                {
-                    "url": f"https://e{i}.com",
-                    "title": f"T{i}",
-                    "content": "s",
-                }
+                {"url": f"https://e{i}.com", "title": f"T{i}", "content": "s"}
                 for i in range(5)
             ],
         }
@@ -277,10 +264,7 @@ class TestSearchSearxng:
         """The message must name the cause, not just the malformed shape."""
         with (
             patch.dict(os.environ, {"SEARXNG_URL": "https://search.example.test/"}),
-            _patch_fetch(
-                module="searxng",
-                return_value=b"error code: 1015",
-            ),
+            _patch_fetch(module="searxng", return_value=b"error code: 1015"),
             pytest.raises(SearchError, match="rate-limit"),
         ):
             _ = searxng("test")
@@ -298,9 +282,7 @@ class TestSearchSearxng:
         payload: Mapping[str, object] = {"results": [empty_result]}
         with _patch_searxng_fetch(payload):
             results = searxng("test")
-        assert results == [
-            SearchResult(url="", title="", snippet=""),
-        ]
+        assert results == [SearchResult(url="", title="", snippet="")]
 
     def test_url_includes_query(self) -> None:
         with _patch_searxng_fetch({"results": []}) as mock:
@@ -313,10 +295,7 @@ class TestSearchSearxng:
     def test_fetch_error_propagates(self) -> None:
         err = FetchError("https://x.com", 500, {}, b"")
         with (
-            patch.dict(
-                os.environ,
-                {"SEARXNG_URL": "https://search.example.test/"},
-            ),
+            patch.dict(os.environ, {"SEARXNG_URL": "https://search.example.test/"}),
             _patch_fetch(module="searxng", side_effect=err),
             pytest.raises(FetchError),
         ):
@@ -958,10 +937,7 @@ class TestSearchDispatchDefaults:
 
     def test_non_general_without_backend_forces_searxng(self) -> None:
         with (
-            patch(
-                "wesearch.search.search.DEFAULT_SEARCH_CHAIN",
-                ("duckduckgo",),
-            ),
+            patch("wesearch.search.search.DEFAULT_SEARCH_CHAIN", ("duckduckgo",)),
             patch("wesearch.search.search.searxng", return_value=[]) as provider,
         ):
             assert search("q", categories="science") == []
@@ -975,10 +951,7 @@ class TestSearchDispatchDefaults:
         )
 
     def test_duckduckgo_dispatch_forwards_headers(self) -> None:
-        with patch(
-            "wesearch.search.search.duckduckgo",
-            return_value=[],
-        ) as provider:
+        with patch("wesearch.search.search.duckduckgo", return_value=[]) as provider:
             assert search("q", backend="duckduckgo", headers={"X": "y"}) == []
         provider.assert_called_once_with(
             "q",
@@ -990,23 +963,11 @@ class TestSearchDispatchDefaults:
 
     def test_general_without_backend_uses_build_default_exactly(self) -> None:
         with (
-            patch(
-                "wesearch.search.search.DEFAULT_SEARCH_CHAIN",
-                ("duckduckgo",),
-            ),
-            patch(
-                "wesearch.search.search.duckduckgo",
-                return_value=[],
-            ) as provider,
+            patch("wesearch.search.search.DEFAULT_SEARCH_CHAIN", ("duckduckgo",)),
+            patch("wesearch.search.search.duckduckgo", return_value=[]) as provider,
         ):
             assert search("q") == []
-        provider.assert_called_once_with(
-            "q",
-            10,
-            None,
-            transport="auto",
-            session=None,
-        )
+        provider.assert_called_once_with("q", 10, None, transport="auto", session=None)
 
 
 _HIT = SearchResult(url="https://hit.example/", title="hit", snippet="")
@@ -1120,10 +1081,7 @@ class TestSearchFallbackChain:
             search("q")
         assert reached == ["searxng"]
 
-    @pytest.mark.parametrize(
-        "failure",
-        [[], FetchError("https://searx", 503, {}, b"")],
-    )
+    @pytest.mark.parametrize("failure", [[], FetchError("https://searx", 503, {}, b"")])
     def test_every_failure_is_named_when_the_whole_chain_fails(
         self,
         failure: list[SearchResult] | FetchError,
@@ -1142,20 +1100,15 @@ class TestSearchFallbackChain:
         context, reached = self._chain(duckduckgo=[_HIT])
         with (
             context,
-            patch(
-                "wesearch.search.search.cached_search",
-                wraps=cached_search,
-            ) as cache,
+            patch("wesearch.search.search.cached_search", wraps=cached_search) as cache,
         ):
             for language in ("en", "es"):
                 for _ in range(2):
                     assert search("q", headers={"Accept-Language": language}) == [_HIT]
             assert reached == ["duckduckgo", "duckduckgo"]
-            assert search(
-                "q",
-                headers={"Accept-Language": "es"},
-                cache_ttl_sec=0,
-            ) == [_HIT]
+            assert search("q", headers={"Accept-Language": "es"}, cache_ttl_sec=0) == [
+                _HIT,
+            ]
         assert reached == ["duckduckgo", "duckduckgo", "duckduckgo"]
         assert [call.kwargs["ttl_sec"] for call in cache.call_args_list] == [
             3600.0,
@@ -1205,9 +1158,7 @@ class TestHeadersArg:
     def test_searxng_custom_headers(self) -> None:
         with _patch_searxng_fetch({"results": []}) as mock:
             searxng("q", headers={"User-Agent": "custom/1.0"})
-        assert _request(mock).content.headers == {
-            "User-Agent": "custom/1.0",
-        }
+        assert _request(mock).content.headers == {"User-Agent": "custom/1.0"}
 
 
 def _request(mock: MagicMock | AsyncMock, index: int = -1) -> RequestParams:

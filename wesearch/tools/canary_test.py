@@ -263,10 +263,7 @@ def test_browser_action_probe_checks_form_values_and_native_screenshot(
         ),
         (
             "click",
-            {
-                "tab_id": probe_tab.tab_id,
-                "selector": "input[name=size][value=small]",
-            },
+            {"tab_id": probe_tab.tab_id, "selector": "input[name=size][value=small]"},
         ),
         ("screenshot", {"tab_id": probe_tab.tab_id}),
     ]

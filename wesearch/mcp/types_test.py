@@ -3,11 +3,7 @@
 from __future__ import annotations
 
 from wesearch.browser import BrowserElement, BrowserResult, BrowserTab
-from wesearch.mcp.types import (
-    FetchBodyParamsSchema,
-    FetchParamsSchema,
-    browser_data,
-)
+from wesearch.mcp.types import FetchBodyParamsSchema, FetchParamsSchema, browser_data
 
 
 def test_browser_data_carries_the_inspection_but_not_the_screenshot() -> None:
