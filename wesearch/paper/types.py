@@ -13,11 +13,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 
-__all__ = [
-    "AuthorRecord",
-    "IdType",
-    "PaperRecord",
-]
+__all__ = ["AuthorRecord", "IdType", "PaperRecord"]
 
 # A paper identifier is either a DOI or an arXiv id; see :mod:`.ids`.
 IdType = Literal["doi", "arxiv"]

@@ -12,11 +12,7 @@ from wesearch.fetch.transport.zendriver import BrowserUnavailableError
 from wesearch.paper import search
 from wesearch.paper.errors import PaperError
 from wesearch.paper.paginate import Page
-from wesearch.paper.providers import (
-    openalex,
-    s2,
-    searxng,
-)
+from wesearch.paper.providers import openalex, s2, searxng
 from wesearch.paper.types import PaperRecord
 
 
@@ -102,11 +98,7 @@ class TestFusedSearch:
 
     def test_one_backend_error_is_partial_not_fatal(self) -> None:
         with (
-            patch.object(
-                search,
-                "_s2_search",
-                side_effect=PaperError("s2 down"),
-            ),
+            patch.object(search, "_s2_search", side_effect=PaperError("s2 down")),
             patch.object(
                 openalex,
                 "search",
@@ -155,11 +147,7 @@ class TestFusedSearch:
 
     def test_total_failure_raises(self) -> None:
         with (
-            patch.object(
-                search,
-                "_s2_search",
-                side_effect=PaperError("s2 down"),
-            ),
+            patch.object(search, "_s2_search", side_effect=PaperError("s2 down")),
             patch.object(openalex, "search", side_effect=PaperError("oa down")),
             pytest.raises(PaperError, match=r"^S2: s2 down; OpenAlex: oa down$"),
         ):
@@ -182,11 +170,7 @@ class TestFusedSearch:
         s2_hits = [_rec(f"s{i}", "s2") for i in range(5)]
         oa_hits = [_rec(f"o{i}", "openalex") for i in range(5)]
         with (
-            patch.object(
-                search,
-                "_s2_search",
-                return_value=(s2_hits, 100, False),
-            ),
+            patch.object(search, "_s2_search", return_value=(s2_hits, 100, False)),
             patch.object(openalex, "search", return_value=(oa_hits, 100, False)),
         ):
             result = search.search("q", limit=5)
@@ -202,11 +186,7 @@ class TestFusedSearch:
         s2_hits = [_rec("solo", "s2"), _rec("shared", "s2")]
         oa_hits = [_rec("oa_solo", "openalex"), _rec("shared", "openalex")]
         with (
-            patch.object(
-                search,
-                "_s2_search",
-                return_value=(s2_hits, 9, False),
-            ),
+            patch.object(search, "_s2_search", return_value=(s2_hits, 9, False)),
             patch.object(openalex, "search", return_value=(oa_hits, 9, False)),
         ):
             result = search.search("q", limit=1)
@@ -492,10 +472,7 @@ def test_search_forwards_the_session_to_every_fetch(source: search.Source) -> No
     session = FetchSession()
     s2_fetch = _SessionFetch(b'{"total": 0, "data": []}')
     oa_fetch = _SessionFetch(b'{"meta": {"count": 0}, "results": []}')
-    with (
-        patch.object(s2, "fetch", s2_fetch),
-        patch.object(openalex, "fetch", oa_fetch),
-    ):
+    with patch.object(s2, "fetch", s2_fetch), patch.object(openalex, "fetch", oa_fetch):
         search.search("q", source=source, session=session)
     sessions = s2_fetch.sessions + oa_fetch.sessions
     assert sessions

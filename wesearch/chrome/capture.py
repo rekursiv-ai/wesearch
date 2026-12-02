@@ -20,12 +20,7 @@ import sys
 import tempfile
 
 
-__all__ = [
-    "chrome_available",
-    "chrome_binary",
-    "die_with_parent",
-    "drive_chrome",
-]
+__all__ = ["chrome_available", "chrome_binary", "die_with_parent", "drive_chrome"]
 
 
 # Here and not inside :func:`die_with_parent`, which runs between ``fork`` and ``exec``:

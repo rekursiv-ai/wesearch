@@ -22,11 +22,7 @@ from wesearch.fetch.session import default_session
 
 logger = logging.getLogger(__name__)
 
-__all__ = [
-    "RedditPayload",
-    "fetch_reddit",
-    "rss_url",
-]
+__all__ = ["RedditPayload", "fetch_reddit", "rss_url"]
 
 type RedditPayload = Literal["rss", "thread_json", "listing_json"]
 

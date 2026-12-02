@@ -36,12 +36,7 @@ from wesearch.types.errors import FetchError
 if TYPE_CHECKING:
     from wesearch.paper.types import IdType
 
-__all__ = [
-    "batch_oa_urls",
-    "download",
-    "download_open",
-    "open_access_url",
-]
+__all__ = ["batch_oa_urls", "download", "download_open", "open_access_url"]
 
 logger = logging.getLogger(__name__)
 

@@ -172,11 +172,7 @@ CORPUS: tuple[Page, ...] = (
     ),
     Page(
         url="https://news.ycombinator.com/item?id=1",
-        probes=(
-            "Y Combinator",
-            "the rising star of venture capital",
-            "Sandhill Road",
-        ),
+        probes=("Y Combinator", "the rising star of venture capital", "Sandhill Road"),
     ),
 )
 

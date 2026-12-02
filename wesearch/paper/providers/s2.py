@@ -293,12 +293,7 @@ def search_paginate(
     def fetch_page(offset: int, size: int) -> dict[str, MutablePlainTree]:
         nonlocal total
         page_params = {**params, "offset": offset, "limit": size}
-        body = get(
-            "/paper/search",
-            page_params,
-            transport=transport,
-            session=session,
-        )
+        body = get("/paper/search", page_params, transport=transport, session=session)
         total = _count(body.get("total"))
         return body
 
@@ -312,11 +307,7 @@ def search_paginate(
         page_size_max=search_page_max,
         is_depth_ceiling=lambda e: e.status == 400,
     )
-    return paper_paginate.paginate(
-        cursor,
-        limit=limit,
-        keep=lambda _e: True,
-    ), total
+    return paper_paginate.paginate(cursor, limit=limit, keep=lambda _e: True), total
 
 
 def paper_record_from(

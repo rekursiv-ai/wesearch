@@ -95,20 +95,10 @@ class GatePolicy:
 
 SITE_POLICIES: Final[tuple[GatePolicy, ...]] = (
     # Google flags an IP that searches faster than a person.
-    GatePolicy(
-        host="www.google.com",
-        path_prefix="/search",
-        interval_sec=5.0,
-        burst=5,
-    ),
+    GatePolicy(host="www.google.com", path_prefix="/search", interval_sec=5.0, burst=5),
     # A result link answers a client that follows more than ~3 quickly with a
     # 3-second refresh page, and a 400 if followed sooner (measured 2026-10-30).
-    GatePolicy(
-        host="www.google.com",
-        path_prefix="/goto",
-        interval_sec=3.5,
-        burst=3,
-    ),
+    GatePolicy(host="www.google.com", path_prefix="/goto", interval_sec=3.5, burst=3),
     # Scholar flags a fixed cadence: uniform 4-10s held ~23 requests per IP before a
     # CAPTCHA where a fixed interval at the same mean burned in ~21. Its bans last
     # roughly a day or two, so a probe sooner only renews one.

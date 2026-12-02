@@ -44,10 +44,7 @@ def test_doi_and_arxiv_keys() -> None:
     ]
     assert measure_fusion_identity._arxiv_keys(
         _record(doi="10.48550/ArXiV.AbC123V2"),
-    ) == [
-        "doi:10.48550/arxiv.abc123v2",
-        "arxiv:abc123",
-    ]
+    ) == ["doi:10.48550/arxiv.abc123v2", "arxiv:abc123"]
 
 
 def test_cross_backend_joins_use_key_intersection() -> None:
@@ -184,11 +181,7 @@ def test_raw_mag_s2_sends_exact_request(monkeypatch: pytest.MonkeyPatch) -> None
     assert calls == [
         (
             "/paper/search",
-            {
-                "query": "query",
-                "fields": s2.S2_PAPER_FIELDS_STR,
-                "limit": 40,
-            },
+            {"query": "query", "fields": s2.S2_PAPER_FIELDS_STR, "limit": 40},
         ),
     ]
 
@@ -218,11 +211,7 @@ def test_raw_records_forwards_searches() -> None:
     oa_records = [_record(doi="10.1/oa")]
     with (
         patch.object(measure_fusion_identity, "search", return_value=s2_result),
-        patch.object(
-            openalex,
-            "search",
-            return_value=(oa_records, 1, True),
-        ),
+        patch.object(openalex, "search", return_value=(oa_records, 1, True)),
     ):
         assert measure_fusion_identity._raw_records("query") == (
             s2_result.records,

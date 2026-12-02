@@ -142,10 +142,7 @@ def test_main_prints_child_and_sleeps(
         ["orphan_probe.py", *arguments, "--hang-seconds", str(hang_seconds)],
     )
     with (
-        patch(
-            "wesearch.chrome.orphan_probe._spawn_child",
-            return_value=4567,
-        ) as spawn,
+        patch("wesearch.chrome.orphan_probe._spawn_child", return_value=4567) as spawn,
         patch("wesearch.chrome.orphan_probe.time.sleep") as sleep,
         patch("wesearch.chrome.orphan_probe.print", wraps=print) as print_pid,
     ):

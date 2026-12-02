@@ -7,11 +7,7 @@ from typing import TYPE_CHECKING, Literal
 from wesearch.browser import BrowserAction, BrowserMode, BrowserResult, BrowserTab
 from wesearch.mcp.schema import Field, Schema
 from wesearch.search.searxng import category_gloss
-from wesearch.search.types import (
-    DEFAULT_SEARCH_CHAIN,
-    SearchBackends,
-    SearxngCategory,
-)
+from wesearch.search.types import DEFAULT_SEARCH_CHAIN, SearchBackends, SearxngCategory
 from wesearch.types.params import Extractor, PolicyParams, Transport
 
 

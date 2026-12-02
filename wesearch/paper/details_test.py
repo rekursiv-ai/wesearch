@@ -11,18 +11,10 @@ from treekle import MutablePlainTree
 import pytest
 
 from wesearch.fetch import FetchSession
-from wesearch.paper.details import (
-    citations,
-    metadata,
-    metadata_batch,
-    references,
-)
+from wesearch.paper.details import citations, metadata, metadata_batch, references
 from wesearch.paper.errors import PaperError
 from wesearch.paper.paginate import Page
-from wesearch.paper.providers import (
-    openalex,
-    s2,
-)
+from wesearch.paper.providers import openalex, s2
 from wesearch.paper.types import PaperRecord
 
 
@@ -115,13 +107,7 @@ class TestCitations:
     def test_s2_requests_exact_citation_path_params_and_options(self) -> None:
         page = Page(entries=[], complete=True)
         with patch.object(s2, "paginate", return_value=page) as paginate:
-            citations(
-                "doi",
-                "10.1/x",
-                limit=7,
-                influential_only=True,
-                year_from=2020,
-            )
+            citations("doi", "10.1/x", limit=7, influential_only=True, year_from=2020)
 
         assert paginate.call_args.args == (
             "/paper/DOI:10.1/x/citations",

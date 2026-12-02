@@ -200,9 +200,7 @@ def test_read_failure_after_open_degrades_to_empty(
     assert zendriver_domains(path=path) == frozenset()
 
 
-def test_corrupt_cache_is_rewritten_rather_than_blocking_writes(
-    tmp_path: Path,
-) -> None:
+def test_corrupt_cache_is_rewritten_rather_than_blocking_writes(tmp_path: Path) -> None:
     """A non-UTF-8 byte must not permanently prevent learning new domains."""
     path = tmp_path / "domains.txt"
     path.write_bytes(b"\xff\xfe not utf-8\n")
@@ -319,9 +317,7 @@ def test_read_domains_uses_close_on_exec_flag(
 
     monkeypatch.setattr(os, "open", record_open)
     assert transport_routing.zendriver_domains(path=path) == {"good.example"}
-    assert calls == [
-        (path, os.O_RDONLY | os.O_CLOEXEC),
-    ]
+    assert calls == [(path, os.O_RDONLY | os.O_CLOEXEC)]
 
 
 def test_carriage_return_domain_is_rejected(tmp_path: Path) -> None:
@@ -348,13 +344,7 @@ def test_remember_uses_private_file_mode(
     monkeypatch.setattr(os, "open", record_open)
     remember_zendriver_domain("private.example", path=path)
 
-    assert calls == [
-        (
-            path,
-            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
-            0o600,
-        ),
-    ]
+    assert calls == [(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)]
 
 
 def test_corrupt_remember_logs_discard(

@@ -109,10 +109,7 @@ class TestSearch:
         assert not complete
 
     def test_open_access_only_keeps_pdf(self) -> None:
-        hits = [
-            _result(title="closed"),
-            _result(title="open", pdf_url="https://x/pdf"),
-        ]
+        hits = [_result(title="closed"), _result(title="open", pdf_url="https://x/pdf")]
         with patch(_TARGET, return_value=hits):
             records, total, complete = searxng.search(
                 "q",

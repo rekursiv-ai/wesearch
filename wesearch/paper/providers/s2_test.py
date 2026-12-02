@@ -132,10 +132,7 @@ class TestPaginate:
     def test_depth_ceiling_400_stops_with_results(self) -> None:
         first = json.dumps({"data": [{"year": 2020}] * 3, "next": 3}).encode()
         ceiling = FetchError("u", 400, {}, b"offset + limit < 10000")
-        with patch(
-            "wesearch.paper.providers.s2.fetch",
-            side_effect=[first, ceiling],
-        ):
+        with patch("wesearch.paper.providers.s2.fetch", side_effect=[first, ceiling]):
             page = s2.paginate("/paper/x/citations", {}, limit=100)
         assert len(page.entries) == 3
         assert not page.complete
@@ -380,10 +377,7 @@ class TestExactInternals:
     def test_get_rejects_array_with_exact_error(self) -> None:
         with (
             patch("wesearch.paper.providers.s2.fetch", _fetch_returning([1])),
-            pytest.raises(
-                TypeError,
-                match=r"^unexpected array from GET /paper/x$",
-            ),
+            pytest.raises(TypeError, match=r"^unexpected array from GET /paper/x$"),
         ):
             s2.get("/paper/x", {})
 
@@ -481,10 +475,7 @@ class TestExactInternals:
 
     def test_author_record_from_empty_values(self) -> None:
         rec = s2.author_record_from(
-            {
-                "affiliations": [{"name": ""}, {"affiliation": ""}],
-                "homepage": "",
-            },
+            {"affiliations": [{"name": ""}, {"affiliation": ""}], "homepage": ""},
         )
         assert (
             rec.author_id,
@@ -518,9 +509,7 @@ class TestExactInternals:
         assert s2.author_record_from({"homepage": 1}).homepage == ""
 
     def test_batch_forwards_retries_and_drops_scalar_miss(self) -> None:
-        fetch = _RecordingFetch(
-            json.dumps([{"x": 1}, 7, None]).encode(),
-        )
+        fetch = _RecordingFetch(json.dumps([{"x": 1}, 7, None]).encode())
         with patch("wesearch.paper.providers.s2.fetch", fetch):
             result = s2.batch(
                 ["a", "b", "c"],
@@ -547,10 +536,7 @@ class TestExactInternals:
 
     def test_get_invalid_json_error_names_path(self) -> None:
         with (
-            patch(
-                "wesearch.paper.providers.s2.fetch",
-                _RecordingFetch(b"bad"),
-            ),
+            patch("wesearch.paper.providers.s2.fetch", _RecordingFetch(b"bad")),
             pytest.raises(
                 BackendError,
                 match=r"^Semantic Scholar returned invalid JSON for /paper/x:",
@@ -572,10 +558,7 @@ class TestExactInternals:
 
     def test_batch_invalid_json_error_names_endpoint(self) -> None:
         with (
-            patch(
-                "wesearch.paper.providers.s2.fetch",
-                _RecordingFetch(b"bad"),
-            ),
+            patch("wesearch.paper.providers.s2.fetch", _RecordingFetch(b"bad")),
             pytest.raises(
                 BackendError,
                 match=r"^Semantic Scholar returned invalid JSON for /paper/batch:",
@@ -679,16 +662,8 @@ class TestExactInternals:
             return cursor.fetch(0, 1)
 
         with (
-            patch.object(
-                paper_paginate,
-                "paginate",
-                side_effect=fetch_page,
-            ),
-            patch.object(
-                s2,
-                "get",
-                return_value={"data": [], "next": None},
-            ) as get,
+            patch.object(paper_paginate, "paginate", side_effect=fetch_page),
+            patch.object(s2, "get", return_value={"data": [], "next": None}) as get,
         ):
             s2.paginate("/x", {}, limit=1)
         get.assert_called_once_with(
@@ -752,11 +727,7 @@ class TestExactInternals:
 
         with (
             patch.object(s2, "get", return_value={"data": [{}]}),
-            patch.object(
-                paper_paginate,
-                "paginate",
-                side_effect=fetch_page,
-            ),
+            patch.object(paper_paginate, "paginate", side_effect=fetch_page),
         ):
             _, total = s2.search_paginate({"query": "x"}, limit=1)
         assert total == 0

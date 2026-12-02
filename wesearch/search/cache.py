@@ -59,9 +59,7 @@ def cached_search(
         return compute()
     base = cache_dir() / "rekursiv-ai" / "wesearch" / "search"
     base.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(
-        json_dumps(dict(key), sort_keys=True).encode(),
-    ).hexdigest()
+    digest = hashlib.sha256(json_dumps(dict(key), sort_keys=True).encode()).hexdigest()
     path = base / f"{digest}.json"
     lock = os.open(
         base / f"{digest}.lock",

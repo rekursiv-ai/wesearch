@@ -121,9 +121,7 @@ def test_an_ordinary_failure_does_not_lock(gate: FileGate) -> None:
     _send(egress="")
 
 
-def test_an_unreachable_site_locks_only_when_its_policy_says_so(
-    gate: FileGate,
-) -> None:
+def test_an_unreachable_site_locks_only_when_its_policy_says_so(gate: FileGate) -> None:
     dropping = (GatePolicy(host="probe.example", unreachable_blocks=True),)
     with pytest.raises(TimeoutError), gated(_URL, egress="", gate=gate, policies=_FAST):
         raise TimeoutError
@@ -253,10 +251,7 @@ def test_challenges_list_oldest_first(clock: _Clock, gate: FileGate) -> None:
     ]
     assert {
         state.challenge_url: state.challenged_at for state in gate.states().values()
-    } == {
-        "https://other.example/b": start,
-        "https://probe.example/a": start + 1.0,
-    }
+    } == {"https://other.example/b": start, "https://probe.example/a": start + 1.0}
 
 
 def test_an_answered_site_drops_its_challenge(clock: _Clock, gate: FileGate) -> None:
@@ -353,10 +348,7 @@ async def test_an_async_paced_caller_uses_the_slot_it_waited_for(
 def test_cooldown_jitter_extends_the_lock_wait(gate: FileGate) -> None:
     policy = GatePolicy(cooldown_sec=2.0, jitter_sec=1.0)
     gate.trip("k", policy)
-    with patch(
-        "wesearch.fetch.gate.random.SystemRandom.uniform",
-        return_value=0.5,
-    ):
+    with patch("wesearch.fetch.gate.random.SystemRandom.uniform", return_value=0.5):
         refusal = gate.admit("k", policy)
     assert refusal.admitted is False
     assert refusal.wait_sec == pytest.approx(2.5)
@@ -462,7 +454,14 @@ def test_a_block_that_waited_on_a_deleted_gate_still_locks() -> None:
 
     def flock(fd: int, op: int) -> None:
         if not unlinked:
-            path = Path(f"/proc/self/fd/{fd}").readlink()
+            opened = os.fstat(fd)
+            (path,) = (
+                gate
+                for gate in (
+                    data_dir() / "rekursiv-ai" / "wesearch" / "ratelimit"
+                ).iterdir()
+                if os.path.samestat(gate.stat(), opened)
+            )
             path.unlink()
             unlinked.append(path)
         real(fd, op)

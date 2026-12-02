@@ -17,12 +17,7 @@ from wesearch.fetch import (
     fetch,
 )
 from wesearch.fetch.common import merge_headers
-from wesearch.search.types import (
-    SearchError,
-    SearchResult,
-    clean_text,
-    strip_scripts,
-)
+from wesearch.search.types import SearchError, SearchResult, clean_text, strip_scripts
 from wesearch.types.errors import PuzzleChallengeError
 
 
@@ -139,10 +134,7 @@ def _duckduckgo_is_challenge(soup: bs4.BeautifulSoup) -> bool:
     return soup.select_one("form#challenge-form") is not None
 
 
-def _duckduckgo_parse(
-    page_html: str,
-    max_results: int,
-) -> list[SearchResult]:
+def _duckduckgo_parse(page_html: str, max_results: int) -> list[SearchResult]:
     """Extract search results from DDG's HTML."""
     if max_results <= 0:
         return []  # The append-before-cap loop would otherwise return one.
@@ -150,9 +142,7 @@ def _duckduckgo_parse(
     strip_scripts(soup)
     results: list[SearchResult] = []
     for container in soup.select("div#links > div.web-result"):
-        link = container.select_one(
-            "h2 a[href]",
-        )
+        link = container.select_one("h2 a[href]")
         if link is None:
             continue
         href = link.get("href")

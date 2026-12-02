@@ -89,10 +89,7 @@ def test_parse_uses_exact_text_extraction_options() -> None:
     def identity(text: str) -> str:
         return text
 
-    with patch(
-        "wesearch.search.duckduckgo.clean_text",
-        side_effect=identity,
-    ):
+    with patch("wesearch.search.duckduckgo.clean_text", side_effect=identity):
         result = _duckduckgo_parse(html, 1)[0]
     assert result.title == "A B"
     assert result.snippet == "S T"
@@ -152,14 +149,8 @@ def test_parse_continues_after_non_string_href() -> None:
         del soup
 
     with (
-        patch(
-            "wesearch.search.duckduckgo.bs4.BeautifulSoup",
-            side_effect=make_soup,
-        ),
-        patch(
-            "wesearch.search.duckduckgo.strip_scripts",
-            side_effect=ignore_scripts,
-        ),
+        patch("wesearch.search.duckduckgo.bs4.BeautifulSoup", side_effect=make_soup),
+        patch("wesearch.search.duckduckgo.strip_scripts", side_effect=ignore_scripts),
     ):
         assert _duckduckgo_parse("ignored", 1) == [
             SearchResult(url="https://x", title="x", snippet=""),
@@ -228,10 +219,7 @@ def test_duckduckgo_default_result_limit_is_ten() -> None:
         )
         + "</div>"
     )
-    with patch(
-        "wesearch.search.duckduckgo.fetch",
-        return_value=html.encode(),
-    ):
+    with patch("wesearch.search.duckduckgo.fetch", return_value=html.encode()):
         assert len(duckduckgo("q")) == 10
 
 

@@ -31,11 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 
-__all__ = [
-    "Profile",
-    "ProfileStore",
-    "parse_set_cookie",
-]
+__all__ = ["Profile", "ProfileStore", "parse_set_cookie"]
 
 
 def parse_set_cookie(header_value: str) -> dict[str, str]:
@@ -178,12 +174,7 @@ class ProfileStore:
             if profile is None:
                 return
             merged = {**profile.cookies, **cookies}
-            self._write(
-                path,
-                _encode(
-                    Profile(cookies=merged, created=profile.created),
-                ),
-            )
+            self._write(path, _encode(Profile(cookies=merged, created=profile.created)))
 
     def _path(self, egress_ip: str, domain: str) -> Path:
         # Quoted: an IPv6 address's colons are illegal in some filenames.
@@ -304,9 +295,4 @@ def _try_decode(raw: bytes) -> Profile | None:
 
 def _encode(profile: Profile) -> bytes:
     """Serialize a profile to JSON bytes."""
-    return json.dumps(
-        {
-            "cookies": profile.cookies,
-            "created": profile.created,
-        },
-    ).encode()
+    return json.dumps({"cookies": profile.cookies, "created": profile.created}).encode()

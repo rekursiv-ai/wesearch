@@ -11,11 +11,7 @@ from urllib.parse import urlparse
 from wesearch.fetch import FetchSession, PolicyParams, RequestParams, fetch
 
 
-__all__ = [
-    "NewsPayload",
-    "fetch_google_news",
-    "matches",
-]
+__all__ = ["NewsPayload", "fetch_google_news", "matches"]
 
 type NewsPayload = Literal["rss", "html"]
 

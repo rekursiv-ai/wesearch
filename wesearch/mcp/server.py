@@ -62,16 +62,8 @@ from wesearch.paper.ids import id_slug, normalize_id
 from wesearch.paper.render import lean_author, lean_record
 from wesearch.search.render import lean_result
 from wesearch.search.search import search
-from wesearch.search.types import (
-    DEFAULT_SEARCH_CHAIN,
-    SearchBackends,
-    SearxngCategory,
-)
-from wesearch.types.params import (
-    Extractor,
-    PolicyParams,
-    Transport,
-)
+from wesearch.search.types import DEFAULT_SEARCH_CHAIN, SearchBackends, SearxngCategory
+from wesearch.types.params import Extractor, PolicyParams, Transport
 from wesearch.web import fetch_web
 
 
@@ -327,10 +319,7 @@ def author_search(
     if limit < 1:
         raise ValueError(f"'limit' must be >= 1, got {limit}.")
     result = authors.search_authors(query, limit=limit, session=_session(ctx))
-    return {
-        "records": [lean_author(r) for r in result.records],
-        "total": result.total,
-    }
+    return {"records": [lean_author(r) for r in result.records], "total": result.total}
 
 
 @mcp.tool()

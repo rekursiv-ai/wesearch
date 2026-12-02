@@ -125,11 +125,7 @@ def test_paper_pdf_writes_cache_file(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr(
-        fetch,
-        "download",
-        _returns((b"%PDF-fake", "arxiv")),
-    )
+    monkeypatch.setattr(fetch, "download", _returns((b"%PDF-fake", "arxiv")))
     monkeypatch.setattr(server, "cache_dir", _returns(tmp_path))
     out = server.paper_pdf("arxiv:2503.01234")
     path = out["path"]
@@ -295,10 +291,7 @@ def test_mcp_renders_every_declared_param(
 def _signature_default(fn: Callable[..., object], name: str) -> object:
     """Return the default value ``fn``'s signature gives ``name``."""
     parameter = inspect.signature(fn).parameters[name]
-    return cast(
-        str | int | float | bool | None,
-        parameter.default,
-    )
+    return cast(str | int | float | bool | None, parameter.default)
 
 
 def test_web_fetch_refuses_private_hosts_for_the_model_url(
@@ -783,8 +776,7 @@ def test_browser_surfaces_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ToolError, match="ValueError: Unknown tab"):
         asyncio.run(
             server.mcp.call_tool(
-                "web_browser",
-                {"action": "inspect", "tab_id": "gone"},
+                "web_browser", {"action": "inspect", "tab_id": "gone"}
             ),
         )
 

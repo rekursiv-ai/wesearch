@@ -25,11 +25,7 @@ from treekle import MutablePlainTree
 from wesearch.paper.errors import BackendError
 
 
-__all__ = [
-    "Cursor",
-    "Page",
-    "paginate",
-]
+__all__ = ["Cursor", "Page", "paginate"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

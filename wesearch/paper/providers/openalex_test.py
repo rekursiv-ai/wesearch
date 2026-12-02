@@ -209,10 +209,7 @@ class TestRequestErrors:
         # That is outside PaperError, so a FUSED search aborted entirely and
         # discarded S2's good result instead of degrading to it.
         with (
-            patch(
-                "wesearch.paper.providers.openalex.fetch",
-                _RecordingFetch(payload),
-            ),
+            patch("wesearch.paper.providers.openalex.fetch", _RecordingFetch(payload)),
             pytest.raises(BackendError, match="expected a JSON object"),
         ):
             openalex.search(
@@ -227,10 +224,7 @@ class TestRequestErrors:
         # json.loads raises UnicodeDecodeError, not JSONDecodeError, on bytes
         # that are not valid UTF-8 -- also outside the caught type.
         with (
-            patch(
-                "wesearch.paper.providers.openalex.fetch",
-                _RecordingFetch(b"\xff"),
-            ),
+            patch("wesearch.paper.providers.openalex.fetch", _RecordingFetch(b"\xff")),
             pytest.raises(BackendError, match="invalid JSON"),
         ):
             openalex.search(
@@ -435,13 +429,7 @@ class TestReferences:
                 False,
                 "openalex:W10|W11",
             ),
-            (
-                [123, "https://openalex.org/W10"],
-                ["ref"],
-                None,
-                True,
-                "openalex:W10",
-            ),
+            ([123, "https://openalex.org/W10"], ["ref"], None, True, "openalex:W10"),
             (
                 [
                     "https://openalex.org/W10",
@@ -502,10 +490,7 @@ class TestReferences:
     def test_unknown_doi_not_found(self) -> None:
         empty: dict[str, MutablePlainTree] = {"results": []}
         with (
-            patch(
-                "wesearch.paper.providers.openalex.fetch",
-                _fetch_returning(empty),
-            ),
+            patch("wesearch.paper.providers.openalex.fetch", _fetch_returning(empty)),
             pytest.raises(NotFoundError),
         ):
             openalex.references("doi", "10.1/missing", limit=None)
@@ -744,10 +729,7 @@ class TestExactInternals:
 
     def test_get_non_object_error_names_actual_type(self) -> None:
         with (
-            patch(
-                "wesearch.paper.providers.openalex.fetch",
-                _RecordingFetch(b"[]"),
-            ),
+            patch("wesearch.paper.providers.openalex.fetch", _RecordingFetch(b"[]")),
             pytest.raises(
                 BackendError,
                 match=r"^OpenAlex returned list, expected a JSON object\.$",

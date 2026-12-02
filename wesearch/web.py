@@ -193,9 +193,7 @@ def _fetch_via_provider(
     if reddit.matches(url):
         body, payload = reddit.fetch_reddit(url, policy=policy, session=session)
         # The public export serves only the RSS payload; the JSON ones need OAuth.
-        kind = {
-            "rss": "rss",
-        }[payload]
+        kind = {"rss": "rss"}[payload]
         _raise_success_challenge(url, body)
         return body, kind
     if google_news.matches(url):

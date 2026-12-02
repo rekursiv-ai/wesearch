@@ -130,10 +130,7 @@ class TestPublicHost:
         )
         with (
             patch("socket.getaddrinfo", return_value=_addrinfo("8.8.8.8")),
-            patch(
-                "wesearch.fetch.common.ipaddress.ip_address",
-                return_value=address,
-            ),
+            patch("wesearch.fetch.common.ipaddress.ip_address", return_value=address),
             pytest.raises(ValueError, match="non-public"),
         ):
             public_host("reserved.example")
@@ -149,10 +146,7 @@ class TestPublicHost:
         )
         with (
             patch("socket.getaddrinfo", return_value=_addrinfo("8.8.8.8")),
-            patch(
-                "wesearch.fetch.common.ipaddress.ip_address",
-                return_value=address,
-            ),
+            patch("wesearch.fetch.common.ipaddress.ip_address", return_value=address),
             pytest.raises(ValueError, match="non-public"),
         ):
             public_host("loopback.example")
@@ -677,10 +671,7 @@ class TestSharedHelpers:
         )
 
     def test_decompress_error_body_passes_empty_encoding_to_decompress(self) -> None:
-        with patch(
-            "wesearch.fetch.common.decompress",
-            return_value=b"ok",
-        ) as decode:
+        with patch("wesearch.fetch.common.decompress", return_value=b"ok") as decode:
             assert decompress_error_body(b"raw", {}) == b"ok"
         decode.assert_called_once_with(b"raw", "")
 

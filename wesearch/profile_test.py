@@ -117,11 +117,7 @@ class TestCookieMerge:
     def test_update_cookies_merges_preserving_prior(self, tmp_path: Path) -> None:
         store = ProfileStore(base_dir=tmp_path, ttl_sec=3600.0)
         created = time.time()
-        store.save(
-            "1.2.3.4",
-            "x.com",
-            Profile(cookies={"a": "1"}, created=created),
-        )
+        store.save("1.2.3.4", "x.com", Profile(cookies={"a": "1"}, created=created))
         store.update_cookies("1.2.3.4", "x.com", {"b": "2"})
         got = store.load("1.2.3.4", "x.com")
         assert got is not None

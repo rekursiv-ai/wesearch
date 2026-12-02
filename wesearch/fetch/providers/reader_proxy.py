@@ -23,10 +23,7 @@ from wesearch.fetch.challenge import is_wall_title
 from wesearch.types.errors import CloudflareChallengeError, FetchError
 
 
-__all__ = [
-    "fetch_reader_proxy",
-    "third_party_render_allowed",
-]
+__all__ = ["fetch_reader_proxy", "third_party_render_allowed"]
 
 
 def third_party_render_allowed() -> bool:
@@ -39,12 +36,7 @@ def third_party_render_allowed() -> bool:
     if os.environ.get("JINA_AI_API_KEY", "").strip():
         return True
     value = os.environ.get("WESEARCH_ALLOW_THIRD_PARTY_RENDER")
-    return value is not None and value.strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return value is not None and value.strip().lower() in ("1", "true", "yes", "on")
 
 
 def fetch_reader_proxy(
@@ -84,10 +76,7 @@ def fetch_reader_proxy(
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     body = fetch(
         proxy_url,
-        request=RequestParams(
-            content=ContentParams(headers=headers),
-            policy=policy,
-        ),
+        request=RequestParams(content=ContentParams(headers=headers), policy=policy),
         session=session,
     )
     # The proxy reports its own failure inside a 200 body.

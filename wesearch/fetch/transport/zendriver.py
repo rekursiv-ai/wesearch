@@ -41,12 +41,7 @@ from wesearch.fetch.challenge import (
     is_shell,
     redirects_soon,
 )
-from wesearch.fetch.common import (
-    ORIGIN_BOUND,
-    cookie_header,
-    origin,
-    pinned_host,
-)
+from wesearch.fetch.common import ORIGIN_BOUND, cookie_header, origin, pinned_host
 from wesearch.fetch.gate import challenged_urls, clear_host
 from wesearch.fetch.session import default_session
 from wesearch.fetch.types import FetchSession
@@ -915,9 +910,7 @@ async def _watch_window(
     """Show ``url`` and each locked site until closed; return the hosts loaded."""
     connection = browser.connection
     if connection is None:
-        raise BrowserUnavailableError(
-            "The visible Chrome has no DevTools connection.",
-        )
+        raise BrowserUnavailableError("The visible Chrome has no DevTools connection.")
     # Agent fetches run in this window too; a blocked one must not unlock its
     # own block. Agent tabs open at ``about:blank#wesearch-agent``, and tabs
     # they open are theirs.
@@ -1180,20 +1173,14 @@ class _RequestGuard:
             command = await self._command(event)
             self._unchecked.remove(event.request_id)
             await self._tab.send(
-                cast(
-                    Generator[dict[str, object], dict[str, object], None],
-                    command,
-                ),
+                cast(Generator[dict[str, object], dict[str, object], None], command),
             )
         except Exception as error:  # noqa: BLE001 -- Retrieved and raised by drain, never discarded.
             self._errors.append(error)
         finally:
             self._tasks.discard(task)
 
-    async def _command(
-        self,
-        event: zendriver.cdp.fetch.RequestPaused,
-    ) -> object:
+    async def _command(self, event: zendriver.cdp.fetch.RequestPaused) -> object:
         target = event.request.url
         # Browser-local subresources use no network host; documents remain HTTP(S).
         if (
