@@ -234,6 +234,9 @@ class _Guard:
             raise FetchError(url, 0, {}, self._tab.navigation_error.encode())
         self._tab.url = url
 
+    async def page_url(self) -> str:
+        return self._tab.url
+
     async def drain(self) -> None:
         pass
 
