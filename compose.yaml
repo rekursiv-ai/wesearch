@@ -1,0 +1,18 @@
+services:
+  wesearch:
+    build:
+      context: .
+      target: "${WESEARCH_BUILD_TARGET:-runtime}"
+    init: true
+    shm_size: 256m
+    environment:
+      SEMANTIC_SCHOLAR_API_KEY: "${SEMANTIC_SCHOLAR_API_KEY:-}"
+      OPENALEX_EMAIL: "${OPENALEX_EMAIL:-}"
+      OPENALEX_API_KEY: "${OPENALEX_API_KEY:-}"
+      BRAVE_API_KEY: "${BRAVE_API_KEY:-}"
+      SEARXNG_URL: "${SEARXNG_URL:-}"
+    volumes:
+      - wesearch-data:/var/lib/wesearch
+
+volumes:
+  wesearch-data:

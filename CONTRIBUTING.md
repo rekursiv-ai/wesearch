@@ -29,6 +29,20 @@ uv run python -c "import wesearch"
 uv build
 ```
 
+### Docker Compose smoke test
+
+Run these commands when changing Docker packaging. They check the Chromium
+binary and the MCP entry point without contacting research providers. The
+[Compose workflow](.github/workflows/compose-smoke.yml) also exercises the
+MCP handshake and tool listing over stdio.
+
+```bash
+docker compose -p wesearch-smoke build
+docker compose -p wesearch-smoke run --rm -T --entrypoint chromium wesearch --version
+docker compose -p wesearch-smoke run --rm -T wesearch </dev/null
+docker compose -p wesearch-smoke down --volumes
+```
+
 ## Public contribution flow
 
 The public repository is synchronized with the canonical source tree. Public
