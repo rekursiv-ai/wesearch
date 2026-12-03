@@ -12,8 +12,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from typing import TYPE_CHECKING, cast, override
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
 import inspect
+import ipaddress
+import socket
 
 from curl_cffi import requests as cc_requests
 from curl_cffi.requests import Headers
@@ -22,7 +25,7 @@ import pytest
 
 from wesearch.fetch import FetchSession, fetch
 from wesearch.fetch.transport import curl, stdlib, transport_routing, zendriver
-from wesearch.fetch.types import Fetch
+from wesearch.fetch.types import Fetch, ValidatedHost
 from wesearch.profile import Profile
 from wesearch.types.errors import CloudflareChallengeError
 from wesearch.types.params import PolicyParams, RequestParams
@@ -36,6 +39,10 @@ if TYPE_CHECKING:
 
 # A public egress, so ``fetch`` never probes for one.
 _EGRESS = "203.0.113.1"
+
+# Captured at import, before the package's ``offline_dns`` fixture answers every
+# lookup as IPv4, which no IPv6 socket can connect with.
+_REAL_GETADDRINFO = socket.getaddrinfo
 
 
 class _Echo(BaseHTTPRequestHandler):
@@ -202,6 +209,69 @@ class TestPrivateHostEnforcement:
             thread.join(timeout=5)
             server.server_close()
         assert body == b"ok"
+
+
+class _V6Server(HTTPServer):
+    address_family = socket.AF_INET6
+
+
+class _HostEcho(BaseHTTPRequestHandler):
+    """Answers every GET with the ``Host`` header it received."""
+
+    def do_GET(self) -> None:
+        body = (self.headers.get("Host") or "").encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+
+@pytest.mark.parametrize("transport", ["curl", "stdlib"])
+def test_a_pinned_ipv6_literal_reaches_the_server_by_its_bracketed_host(
+    session: FetchSession,
+    transport: Transport,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An IPv6 literal reaches the server through each real HTTP library.
+
+    Measured: curl rejected an unbracketed ``RESOLVE`` host (error 49), and
+    Cloudflare answered 403 to an unbracketed ``Host``. Only the public-address
+    check is stood in for.
+    """
+    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
+    server = _V6Server(("::1", 0), _HostEcho)
+    port = server.server_address[1]
+    thread = Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    # ``0::1``, not ``::1``: like a public address, it opens with a group curl
+    # would take for a host name; an unbracketed ``::1`` happens to parse.
+    pin = ValidatedHost(host="0::1", ip="::1")
+    try:
+        with (
+            patch.object(curl, "pinned_host", return_value=pin),
+            patch.object(stdlib, "pinned_host", return_value=pin),
+        ):
+            body = fetch(
+                f"http://[0::1]:{port}/",
+                request=RequestParams(policy=PolicyParams(transport=transport)),
+                session=session,
+            )
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+    # `curl` writes the address in canonical form; an unbracketed one has no port.
+    received = urlsplit(f"//{body.decode()}")
+    assert ipaddress.ip_address(received.hostname or "") == ipaddress.ip_address("::1")
+    assert received.port == port
 
 
 class TestOneTransportContract:

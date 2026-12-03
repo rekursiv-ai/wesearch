@@ -65,13 +65,12 @@ def public_host(hostname: str) -> ValidatedHost:
       ValueError: When the host does not resolve or any address is not public.
 
     """
-    host = urlparse(f"//{hostname}").hostname
-    if host is None:
+    if not hostname:
         raise ValueError("URL has no host.")
     try:
-        ips = [str(info[4][0]) for info in socket.getaddrinfo(host, None)]
+        ips = [str(info[4][0]) for info in socket.getaddrinfo(hostname, None)]
     except (socket.gaierror, UnicodeError) as e:
-        raise ValueError(f"DNS resolution failed for {host!r}: {e}") from e
+        raise ValueError(f"DNS resolution failed for {hostname!r}: {e}") from e
     for candidate in ips:
         address = ipaddress.ip_address(candidate)
         if (
@@ -83,14 +82,17 @@ def public_host(hostname: str) -> ValidatedHost:
             or address.is_unspecified
         ):
             raise ValueError(
-                f"Refusing to fetch {host!r} (resolves to non-public address "
+                f"Refusing to fetch {hostname!r} (resolves to non-public address "
                 f"{address}).",
             )
     if not ips:
-        raise ValueError(f"DNS resolution returned no address for {host!r}.")
+        raise ValueError(f"DNS resolution returned no address for {hostname!r}.")
     # IPv4 first: a pinned IPv6 address on a network with no v6 route fails,
     # where an unpinned client would have fallen back to v4.
-    return ValidatedHost(host=host, ip=next((a for a in ips if ":" not in a), ips[0]))
+    return ValidatedHost(
+        host=hostname,
+        ip=next((a for a in ips if ":" not in a), ips[0]),
+    )
 
 
 def pinned_host(url: str, *, allow_private_hosts: bool) -> ValidatedHost | None:
@@ -161,8 +163,8 @@ def origin(url: str) -> str:
 
     """
     parsed = urlparse(url)
-    host = bracket_ipv6(parsed.hostname or "")
-    return f"{parsed.scheme}://{host_header(host, parsed.port, parsed.scheme)}"
+    host = host_header(parsed.hostname or "", parsed.port, parsed.scheme)
+    return f"{parsed.scheme}://{host}"
 
 
 class DecompressionError(ValueError):
@@ -277,6 +279,7 @@ def redirect_target(current_url: str, status: int, headers: dict[str, str]) -> s
 
 def host_header(host: str, port: int | None, scheme: str) -> str:
     """Return the ``Host`` header value: the host, plus a non-default port."""
+    host = bracket_ipv6(host)
     if port is None or port == DEFAULT_PORTS.get(scheme):
         return host
     return f"{host}:{port}"

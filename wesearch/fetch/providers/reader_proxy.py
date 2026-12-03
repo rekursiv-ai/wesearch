@@ -20,6 +20,7 @@ from wesearch.fetch import (
     fetch,
 )
 from wesearch.fetch.challenge import is_wall_title, visible_chars
+from wesearch.fetch.common import pinned_host
 from wesearch.types.errors import (
     CloudflareChallengeError,
     FetchError,
@@ -65,8 +66,12 @@ def fetch_reader_proxy(
     Raises:
       FetchError: When third-party rendering is not permitted, or when the
         proxy signals a soft failure (a ``Warning:`` sentinel in a 200 body).
+      ValueError: When ``url``'s host is not public, whatever ``policy`` allows.
 
     """
+    # Not ``policy.allow_private_hosts``: that permits a local fetch, but the proxy
+    # cannot reach a private host, so sending one would only disclose it.
+    pinned_host(url, allow_private_hosts=False)
     if not third_party_render_allowed():
         raise FetchError(
             url,

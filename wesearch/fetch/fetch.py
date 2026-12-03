@@ -394,7 +394,15 @@ def _send(
             )
             break
         except FetchError as error:
-            retryable = error.status in (0, 429, 500, 502, 503, 504)
+            # A block refuses this IP, whatever its status says; another try deepens it.
+            retryable = not isinstance(error, BotDetectionError) and error.status in (
+                0,
+                429,
+                500,
+                502,
+                503,
+                504,
+            )
             if not retryable or attempt == params.retry.retries:
                 raise
             delay_sec = params.retry.backoff_delay(attempt, error.headers)

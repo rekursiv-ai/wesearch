@@ -7,14 +7,13 @@ reuse) is exercised with no Chrome and no network.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import GeneratorType, MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, BinaryIO, ClassVar, Final, cast, override
 from unittest.mock import AsyncMock, Mock, patch
-from urllib.parse import urlsplit
 
 import asyncio
 import contextlib
@@ -30,7 +29,7 @@ import threading
 import time
 
 from treekle import from_plain
-from zendriver import Browser, Tab
+from zendriver import Browser, Config, Tab
 from zendriver.cdp import fetch, network, page, security, target
 from zendriver.core.browser import CookieJar
 from zendriver.core.config import find_executable
@@ -41,15 +40,15 @@ import asyncio_atexit
 import pytest
 
 from wesearch.chrome.capture import chrome_binary
-from wesearch.fetch.common import pinned_host
 from wesearch.fetch.gate import FileGate, GatePolicy
 from wesearch.fetch.session import default_session
 from wesearch.fetch.transport import zendriver
 from wesearch.fetch.transport.zendriver import BrowserPool, _load
 from wesearch.fetch.types import FetchSession
+from wesearch.lib.posix.systemd import Scoping
 from wesearch.lib.testing.clock_fake import FakeClockLoop
 from wesearch.lib.userdirs import data_dir
-from wesearch.types.errors import CloudflareChallengeError, FetchError
+from wesearch.types.errors import CloudflareChallengeError, FetchError, GoogleSorryError
 from wesearch.types.params import ignore
 
 
@@ -87,6 +86,13 @@ def _stub_browser_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     # The shared fixture keeps the operator's Chrome for Testing findable, which
     # would replace the fake on macOS.
     monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    # A systemd host would put ``systemd-run`` ahead of the fake in every launch.
+    monkeypatch.setattr(zendriver, "Scoping", partial(Scoping, run=_no_systemd))
+
+
+def _no_systemd(argv: Sequence[str]) -> tuple[int, str]:
+    del argv
+    return 127, ""
 
 
 # A fake profile dir; the browser is mocked in every test, so it is never
@@ -126,12 +132,12 @@ class _FakeCookieJar:
 # the fake and be rejected in production -- the exact direction a test must never fail
 # in. Only the two fields the transport reads carry meaning; the rest are the shape the
 # class requires.
-def _main_frame_navigated() -> page.FrameNavigated:
+def _main_frame_navigated(url: str = "https://walled.example/") -> page.FrameNavigated:
     """Return a real ``FrameNavigated`` for the MAIN frame (``parent_id is None``)."""
     frame = page.Frame(
         id_=page.FrameId("main"),
         loader_id=network.LoaderId("loader"),
-        url="https://walled.example/",
+        url=url,
         domain_and_registry="walled.example",
         security_origin="https://walled.example",
         mime_type="text/html",
@@ -163,20 +169,75 @@ def _document_response(
         loader_id=network.LoaderId("l"),
         timestamp=network.MonotonicTime(0.0),
         type_=kind,
-        response=network.Response(
-            url=url,
-            status=status,
-            status_text="",
-            headers=network.Headers(headers or {}),
-            mime_type="text/html",
-            charset="utf-8",
-            connection_reused=False,
-            connection_id=0.0,
-            encoded_data_length=0.0,
-            security_state=security.SecurityState.SECURE,
-        ),
+        response=_response(url, status=status, headers=headers),
         has_extra_info=False,
         frame_id=page.FrameId(frame),
+    )
+
+
+def _cdp_error(
+    method: str,
+    *,
+    params: dict[str, object],
+    message: str,
+) -> ProtocolException:
+    """Return Chrome's error for ``method`` as zendriver's ``Connection.send`` raises it."""
+    error = ProtocolException({"code": -32_000, "message": message})
+    error.message = f"{message}\ncommand:{method}\nparams:{params}"
+    return error
+
+
+def _redirect_sent(
+    target: str,
+    *,
+    origin_url: str,
+    status: int,
+) -> network.RequestWillBeSent:
+    """Return the ``RequestWillBeSent`` Chrome sends for a main-frame redirect hop."""
+    return network.RequestWillBeSent(
+        request_id=network.RequestId("r"),
+        loader_id=network.LoaderId("l"),
+        document_url=target,
+        request=network.Request(
+            url=target,
+            method="GET",
+            headers=network.Headers({}),
+            initial_priority=network.ResourcePriority.HIGH,
+            referrer_policy="no-referrer",
+        ),
+        timestamp=network.MonotonicTime(0.0),
+        wall_time=network.TimeSinceEpoch(0.0),
+        initiator=network.Initiator(type_="other"),
+        redirect_has_extra_info=False,
+        redirect_response=_response(
+            origin_url,
+            status=status,
+            headers={"location": target},
+        ),
+        type_=network.ResourceType.DOCUMENT,
+        frame_id=page.FrameId(_TAB_ID),
+        has_user_gesture=False,
+        render_blocking_behavior=None,
+    )
+
+
+def _response(
+    url: str,
+    *,
+    status: int,
+    headers: dict[str, str] | None,
+) -> network.Response:
+    return network.Response(
+        url=url,
+        status=status,
+        status_text="",
+        headers=network.Headers(headers or {}),
+        mime_type="text/html",
+        charset="utf-8",
+        connection_reused=False,
+        connection_id=0.0,
+        encoded_data_length=0.0,
+        security_state=security.SecurityState.SECURE,
     )
 
 
@@ -218,7 +279,10 @@ class _FakeTab:
         self.commands: list[object] = []
         self.handlers: list[Callable[[object], object]] = []
         self.paused_handlers: list[Callable[[object], object]] = []
-        self.response_handlers: list[Callable[[object], object]] = []
+        self.network_handlers: dict[type[object], list[Callable[[object], object]]] = {
+            network.ResponseReceived: [],
+            network.RequestWillBeSent: [],
+        }
         self.continued_requests: list[str] = []
         self.failed_requests: list[str] = []
         self.event_tasks: set[asyncio.Task[object]] = set()
@@ -230,10 +294,12 @@ class _FakeTab:
         # True between a navigation and its ready-state wait -- the window in
         # which the new document exists but has not parsed.
         self._is_parsing = False
+        self._page_attached = True
+        self._paused: dict[str, fetch.RequestPaused] = {}
 
     def add_handler(
         self,
-        event_type: object,
+        event_type: type[object],
         handler: Callable[[object], object],
     ) -> None:
         # Routed by event type, mirroring zendriver's own dispatch: the
@@ -242,26 +308,28 @@ class _FakeTab:
         if event_type is fetch.RequestPaused:
             self.paused_handlers.append(handler)
             return
-        if event_type is network.ResponseReceived:
-            self.response_handlers.append(handler)
+        if event_type in (network.ResponseReceived, network.RequestWillBeSent):
+            self.network_handlers[event_type].append(handler)
             return
         assert event_type is page.FrameNavigated
         self.handlers.append(handler)
 
     def remove_handlers(
         self,
-        event_type: object,
+        event_type: type[object],
         handler: Callable[[object], object],
     ) -> None:
         if event_type is fetch.RequestPaused:
             self.paused_handlers.remove(handler)
-        elif event_type is network.ResponseReceived:
-            self.response_handlers.remove(handler)
+        elif event_type in (network.ResponseReceived, network.RequestWillBeSent):
+            self.network_handlers[event_type].remove(handler)
         else:
             self.handlers.remove(handler)
 
     def pause_request(self, event: object) -> None:
         """Deliver intercepted requests using zendriver's async callback dispatch."""
+        if isinstance(event, fetch.RequestPaused):
+            self._paused[str(event.request_id)] = event
         self._dispatch(self.paused_handlers, event)
 
     def _dispatch(
@@ -305,17 +373,39 @@ class _FakeTab:
             default=dict[str, object](),
         )
         method = from_plain(payload.get("method"), str, default="")
+        if (
+            method in ("Page.setWebLifecycleState", "Page.getNavigationHistory")
+            and not self._page_attached
+        ):
+            raise _cdp_error(
+                method,
+                params=params,
+                message="Not attached to an active page",
+            )
         if method == "Page.navigate":
             await self.navigate(from_plain(params["url"], str))
-            # Chrome commits the document after it replies, as a main-frame
-            # FrameNavigated carrying the reply's loader.
-            asyncio.get_running_loop().call_soon(
-                self._dispatch,
-                self.handlers,
-                _main_frame_navigated(),
+            # A page document the guard refused fails its navigation.
+            error_text = self.navigation_error or (
+                None if self._page_attached else "net::ERR_ACCESS_DENIED"
             )
+            if error_text is None:
+                # Chrome commits the document after it replies, as a main-frame
+                # FrameNavigated carrying the reply's loader.
+                asyncio.get_running_loop().call_soon(
+                    self._dispatch,
+                    self.handlers,
+                    _main_frame_navigated(),
+                )
+            # Measured: no page for ~25ms after these, until the error page commits.
+            elif self._page_attached and error_text in (
+                "net::ERR_ACCESS_DENIED",
+                "net::ERR_NAME_NOT_RESOLVED",
+                "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+            ):
+                self._page_attached = False
+                asyncio.get_running_loop().call_later(0.01, self._commit_error_page)
             # Chrome's reply: frame, loader, error text, download.
-            return ("main", "loader", self.navigation_error, None)
+            return ("main", "loader", error_text, None)
         if method == "Page.getNavigationHistory":
             return 0, [
                 page.NavigationEntry(
@@ -331,7 +421,23 @@ class _FakeTab:
             self.continued_requests.append(request_id)
         elif method == "Fetch.failRequest" and request_id:
             self.failed_requests.append(request_id)
+            refused = self._paused.get(request_id)
+            if (
+                refused is not None
+                and refused.resource_type == network.ResourceType.DOCUMENT
+                and refused.frame_id == self.target_id
+            ):
+                self._page_attached = False
+                asyncio.get_running_loop().call_later(0.01, self._commit_error_page)
         return None
+
+    def _commit_error_page(self) -> None:
+        """Commit Chrome's error page: the tab has a page again, and says so."""
+        self._page_attached = True
+        self._dispatch(
+            self.handlers,
+            _main_frame_navigated("chrome-error://chromewebdata/"),
+        )
 
     async def wait(self) -> None:
         """Stand in for zendriver's wait for the listener to go idle."""
@@ -353,7 +459,7 @@ class _FakeTab:
             self.pause_request(event)
         self._paused_events = []
         for event in self._responses:
-            self._dispatch(self.response_handlers, event)
+            self._dispatch(self.network_handlers[type(event)], event)
         self._responses = []
         # Drained by yielding, never by sleeping: the guard's reply crosses two
         # scheduler stages (``call_soon_threadsafe``, then the task it creates),
@@ -843,16 +949,17 @@ class _EchoUserAgent(BaseHTTPRequestHandler):
 
 
 class _CrossSiteFrames(BaseHTTPRequestHandler):
-    """Serve a page framing another site, whose frame loads an image."""
+    """Serve a page framing another site, whose frame loads a private image."""
 
     served: ClassVar[list[str]] = []
-    inner: ClassVar[str] = ""
+    frame: ClassVar[str] = ""
+    private: ClassVar[str] = ""
 
     def do_GET(self) -> None:
         self.served.append(f"{self.headers.get('Host', '')}{self.path}")
         body = {
-            "/": f'<html><body>outer<iframe src="{self.inner}/frame"></iframe></body></html>',
-            "/frame": '<html><body>inner<img src="/pixel"></body></html>',
+            "/": f'<html><body>outer<iframe src="{self.frame}/frame"></iframe></body></html>',
+            "/frame": f'<html><body>inner<img src="{self.private}/pixel"></body></html>',
         }.get(self.path, "x").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -866,14 +973,15 @@ class _CrossSiteFrames(BaseHTTPRequestHandler):
 
 
 @pytest.mark.browser_zendriver
-def test_the_host_policy_reaches_into_cross_site_frames(
+def test_chrome_keeps_a_public_pages_frames_off_the_private_network(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A cross-site frame's own requests must pass the same host check.
+    """The shared Chrome, as launched, refuses a frame's private request by itself.
 
-    Measured: Chrome ran the frame in its own process, the tab's interception
-    never saw its image, and the image reached the refused host.
+    The tab's interception never sees a cross-site frame's requests: Chrome runs
+    the frame in a target of its own. Its Local Network Access covers them; the
+    test marks the two servers public, as an internet page would be.
     """
     monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
     monkeypatch.setattr("zendriver.core.util.free_port", free_port)
@@ -881,24 +989,33 @@ def test_the_host_policy_reaches_into_cross_site_frames(
     monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
     _launchable_chrome_or_skip()
     monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
-
-    def refuse_pixels(url: str, *, allow_private_hosts: bool) -> object:
-        if urlsplit(url).path == "/pixel":
-            raise ValueError(f"refused {url}")
-        return pinned_host(url, allow_private_hosts=allow_private_hosts)
-
-    monkeypatch.setattr("wesearch.fetch.transport.zendriver.pinned_host", refuse_pixels)
     monkeypatch.setattr(_CrossSiteFrames, "served", [])
     outer = ThreadingHTTPServer(("127.0.0.1", 0), _CrossSiteFrames)
-    inner = ThreadingHTTPServer(("127.0.0.2", 0), _CrossSiteFrames)
+    frame = ThreadingHTTPServer(("127.0.0.4", 0), _CrossSiteFrames)
+    private = ThreadingHTTPServer(("127.0.0.2", 0), _CrossSiteFrames)
     monkeypatch.setattr(
         _CrossSiteFrames,
-        "inner",
-        f"http://127.0.0.2:{inner.server_port}",
+        "frame",
+        f"http://127.0.0.4:{frame.server_port}",
     )
+    monkeypatch.setattr(
+        _CrossSiteFrames,
+        "private",
+        f"http://127.0.0.2:{private.server_port}",
+    )
+    launch_args = Config.__call__
+    public = (
+        "--ip-address-space-overrides="
+        f"127.0.0.1:{outer.server_port}=public,127.0.0.4:{frame.server_port}=public"
+    )
+
+    def args_with_public_servers(config: Config) -> list[str]:
+        return [*launch_args(config), public]
+
+    monkeypatch.setattr(Config, "__call__", args_with_public_servers)
+    servers = (outer, frame, private)
     threads = [
-        threading.Thread(target=server.serve_forever, daemon=True)
-        for server in (outer, inner)
+        threading.Thread(target=server.serve_forever, daemon=True) for server in servers
     ]
     for thread in threads:
         thread.start()
@@ -911,12 +1028,12 @@ def test_the_host_policy_reaches_into_cross_site_frames(
         )
     finally:
         session.close()
-        for server in (outer, inner):
+        for server in servers:
             server.shutdown()
         for thread in threads:
             thread.join()
-    assert f"127.0.0.2:{inner.server_port}/frame" in _CrossSiteFrames.served
-    assert f"127.0.0.2:{inner.server_port}/pixel" not in _CrossSiteFrames.served
+    assert f"127.0.0.4:{frame.server_port}/frame" in _CrossSiteFrames.served
+    assert f"127.0.0.2:{private.server_port}/pixel" not in _CrossSiteFrames.served
 
 
 @pytest.mark.browser_zendriver
@@ -1885,6 +2002,20 @@ def _request_paused(
     )
 
 
+def _resolve_one_after_two(
+    two_resolved: threading.Event,
+    url: str,
+    *,
+    allow_private_hosts: bool,
+) -> None:
+    """Resolve ``/one`` only once ``/two`` has, or after 0.05s if it never does."""
+    del allow_private_hosts
+    if url.endswith("/one"):
+        two_resolved.wait(timeout=0.05)
+    else:
+        two_resolved.set()
+
+
 class TestBrowserHonorsPrivateHostsPerHop:
     """Chrome follows redirects itself, so each hop must be checked before it runs.
 
@@ -2080,8 +2211,10 @@ class TestBrowserHonorsPrivateHostsPerHop:
         methods = [c["method"] for c in tab.wire_commands]
         assert methods == [
             "Fetch.enable",
+            "Page.setWebLifecycleState",
             "Page.navigate",
             "Page.getNavigationHistory",
+            "Page.setWebLifecycleState",
             "Fetch.disable",
         ]
 
@@ -2136,9 +2269,39 @@ class TestBrowserHonorsPrivateHostsPerHop:
         browser = _FakeBrowser(
             paused_events=[_request_paused("https://example.com/next")],
         )
-        tab = self._run(browser, on_redirect=refuse)
+        with pytest.raises(RuntimeError, match="caller refused the hop"):
+            self._run(browser, on_redirect=refuse)
+        tab = browser.last_tab
+        assert tab is not None
         assert tab.failed_requests == ["req-1"]
         assert tab.continued_requests == []
+
+    def test_a_redirect_refusal_reaches_the_caller(self) -> None:
+        """A caller's refusal must surface as its own error, not a dropped connection.
+
+        Google answers a flagged IP with a redirect to /sorry, which
+        ``GoogleSorryError`` refuses. Reported as status 0 instead, the gate never
+        locked the site and every caller kept retrying into the ban.
+        """
+
+        def sorry(url: str) -> None:
+            raise GoogleSorryError("flagged", url=url)
+
+        tab = _FakeTab(
+            content="",
+            href="",
+            paused_events=[_request_paused("https://www.google.com/sorry/index")],
+        )
+        tab.navigation_error = "net::ERR_ACCESS_DENIED"
+        with pytest.raises(GoogleSorryError):
+            asyncio.run(
+                _drive(
+                    _browser_with(tab),
+                    "https://www.google.com/search?q=x",
+                    on_redirect=sorry,
+                ),
+            )
+        assert tab.failed_requests == ["req-1"]
 
     def test_a_canonicalized_initial_request_is_not_a_hop(self) -> None:
         """Chrome normalizes the URL it was given; that is not a redirect."""
@@ -2190,7 +2353,10 @@ class TestBrowserHonorsPrivateHostsPerHop:
         browser = _FakeBrowser(
             paused_events=[_request_paused("https://public.example/next")],
         )
-        tab = self._run(browser, max_redirects=0)
+        with pytest.raises(FetchError):
+            self._run(browser, max_redirects=0)
+        tab = browser.last_tab
+        assert tab is not None
         assert tab.failed_requests == ["req-1"]
         assert tab.continued_requests == []
 
@@ -2202,7 +2368,33 @@ class TestBrowserHonorsPrivateHostsPerHop:
                 _request_paused("https://public.example/two", request_id="hop-2"),
             ],
         )
-        tab = self._run(browser, max_redirects=1)
+        with pytest.raises(FetchError):
+            self._run(browser, max_redirects=1)
+        tab = browser.last_tab
+        assert tab is not None
+        assert tab.continued_requests == ["hop-1"]
+        assert tab.failed_requests == ["hop-2"]
+
+    def test_hops_count_in_arrival_order_whatever_their_lookups_take(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A slow lookup for the first hop must not let the second take its slot."""
+        monkeypatch.setattr(
+            zendriver,
+            "pinned_host",
+            partial(_resolve_one_after_two, threading.Event()),
+        )
+        browser = _FakeBrowser(
+            paused_events=[
+                _request_paused("https://public.example/one", request_id="hop-1"),
+                _request_paused("https://public.example/two", request_id="hop-2"),
+            ],
+        )
+        with pytest.raises(FetchError):
+            self._run(browser, max_redirects=1)
+        tab = browser.last_tab
+        assert tab is not None
         assert tab.continued_requests == ["hop-1"]
         assert tab.failed_requests == ["hop-2"]
 
@@ -2720,6 +2912,138 @@ async def test_request_guard_drain_has_its_own_deadline() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_guarded_page_runs_script_only_while_guarded() -> None:
+    """Between actions no guard watches a page, so its timers must not run.
+
+    Measured live: a page's delayed ``location.href`` to a private host left
+    the browser tool's tab after the action that opened it had returned.
+    """
+    tab = _FakeTab(content="ok", href="")
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ):
+        pass
+    assert [
+        (c["method"], from_plain(c.get("params"), dict[str, object], default={}))
+        for c in tab.wire_commands
+        if c["method"] != "Fetch.enable"
+    ] == [
+        ("Page.setWebLifecycleState", {"state": "active"}),
+        ("Page.setWebLifecycleState", {"state": "frozen"}),
+        ("Fetch.disable", {}),
+    ]
+    assert tab.wire_commands[0]["method"] == "Fetch.enable"
+
+
+def test_a_page_chrome_dropped_is_not_frozen_over_the_loads_error() -> None:
+    """A navigation Chrome abandons leaves no page, and a frozen-state change fails.
+
+    Measured live: WebFetch of ``httpbin.org/redirect/15`` reported Chrome's
+    "Not attached to an active page" from the freeze, not the spent 302.
+    """
+    tab = _FakeTab(
+        content="",
+        href="https://example.com/one",
+        paused_events=[_request_paused("https://example.com/two")],
+        responses=[
+            _redirect_sent(
+                "https://example.com/two",
+                origin_url="https://example.com/one",
+                status=302,
+            ),
+        ],
+    )
+    tab.navigation_error = "net::ERR_ACCESS_DENIED"
+    with pytest.raises(FetchError) as error:
+        asyncio.run(
+            _drive(_browser_with(tab), "https://example.com/one", max_redirects=0),
+        )
+    assert error.value.status == 302
+    assert tab.wire_commands[-1]["method"] == "Fetch.disable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_text",
+    ["net::ERR_ACCESS_DENIED", "net::ERR_NAME_NOT_RESOLVED"],
+)
+async def test_a_failed_navigation_returns_once_chrome_has_a_page_again(
+    error_text: str,
+) -> None:
+    """The tab has a page again when a failed navigation returns.
+
+    Measured: the browser tool's next action on the tab failed with
+    ``Unsupported URL scheme ''`` -- for ~25ms Chrome had no page to report.
+    """
+    tab = _FakeTab(content="", href="https://example.com/gone")
+    tab.navigation_error = error_text
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+        allow_private_hosts=True,
+    ) as guard:
+        with pytest.raises(FetchError):
+            await guard.navigate("https://example.com/gone")
+        # Read once, not through ``guard.page_url``, which would wait for a page.
+        index, entries = cast(
+            tuple[int, list[page.NavigationEntry]],
+            await tab.send(page.get_navigation_history()),
+        )
+        assert entries[index].url == "https://example.com/gone"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_page_navigation_outside_navigate_reports_the_refusal() -> None:
+    """A refused click-through is reported, not Chrome's error freezing the dropped page."""
+    tab = _FakeTab(content="ok", href="https://public.example/")
+    with pytest.raises(ValueError, match="non-public"):
+        await _follow_link(tab, "http://127.0.0.1:1/admin")
+    assert tab.failed_requests == ["req-1"]
+
+
+async def _follow_link(tab: _FakeTab, url: str) -> None:
+    """Have the page in ``tab`` navigate to ``url``, as a click does, under a guard."""
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+        initial_url="https://public.example/",
+    ) as guard:
+        tab.pause_request(_request_paused(url))
+        await guard.drain()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_freeze_of_a_live_page_is_not_swallowed() -> None:
+    """Only a dropped page is exempt: a page that stays unfrozen can run unguarded."""
+    tab = _UnfreezableTab(content="ok", href="")
+    with pytest.raises(ProtocolException, match="Some other failure"):
+        async with zendriver.guard_requests(
+            cast(Tab, tab),
+            deadline=asyncio.get_running_loop().time() + 1,
+        ):
+            pass
+
+
+class _UnfreezableTab(_FakeTab):
+    """A tab whose page Chrome refuses to freeze for a reason other than no page."""
+
+    @override
+    async def send(self, command: object) -> object:
+        reply = await super().send(command)
+        sent = self.wire_commands[-1]
+        if sent["method"] == "Page.setWebLifecycleState" and sent["params"] == {
+            "state": "frozen",
+        }:
+            raise _cdp_error(
+                "Page.setWebLifecycleState",
+                params={"state": "frozen"},
+                message="Some other failure",
+            )
+        return reply
+
+
+@pytest.mark.asyncio
 async def test_request_guard_timeout_does_not_wait_for_dns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2891,11 +3215,17 @@ async def test_request_guard_bounds_unresponsive_disable(
 
 
 def test_guard_ignores_events_other_than_paused_requests() -> None:
-    browser = _FakeBrowser(paused_events=[object()], responses=[object()])
-    _load_page(browser)
+    request = replace(
+        _redirect_sent("https://example.com/", origin_url="", status=0),
+        redirect_response=None,
+    )
+    seen: list[int] = []
+    browser = _FakeBrowser(paused_events=[object()], responses=[request])
+    _load_page(browser, on_response=lambda status, _h, _u: seen.append(status))
     assert browser.last_tab is not None
     assert browser.last_tab.continued_requests == []
     assert browser.last_tab.failed_requests == []
+    assert seen == [200]
 
 
 def test_load_closes_the_tab_when_loading_fails() -> None:
@@ -2948,6 +3278,76 @@ def test_load_reports_an_empty_error_response_by_its_status() -> None:
         _load_page(_browser_with(tab), "https://example.com/gone")
     assert error.value.status == 404
     assert error.value.url == "https://example.com/gone"
+
+
+@pytest.mark.parametrize("status", [204, 200], ids=["no-content", "download"])
+def test_an_aborted_load_reports_the_response_chrome_received(status: int) -> None:
+    """Chrome aborts a 204 or a download after its response arrived.
+
+    Measured live: ``responseReceived`` with the status, then ``net::ERR_ABORTED``.
+    Reported as status 0, a failed connection, WebFetch sent the URL to the
+    third-party reader proxy.
+    """
+    tab = _FakeTab(
+        content="",
+        href="https://example.com/file",
+        responses=[_document_response("https://example.com/file", status)],
+    )
+    tab.navigation_error = "net::ERR_ABORTED"
+    with pytest.raises(FetchError) as error:
+        _load_page(_browser_with(tab), "https://example.com/file")
+    assert error.value.status == status
+    assert error.value.url == "https://example.com/file"
+    assert error.value.body == b"net::ERR_ABORTED"
+
+
+def test_a_spent_redirect_budget_reports_the_last_redirect() -> None:
+    """The hop past the budget is refused after its redirect response arrived.
+
+    Measured live: ``httpbin.org/redirect/15`` came back status 0 and WebFetch
+    sent it to the third-party reader proxy.
+    """
+    tab = _FakeTab(
+        content="",
+        href="https://example.com/one",
+        paused_events=[_request_paused("https://example.com/two")],
+        responses=[
+            _redirect_sent(
+                "https://example.com/two",
+                origin_url="https://example.com/one",
+                status=302,
+            ),
+        ],
+    )
+    tab.navigation_error = "net::ERR_ACCESS_DENIED"
+    with pytest.raises(FetchError) as error:
+        asyncio.run(
+            _drive(_browser_with(tab), "https://example.com/one", max_redirects=0),
+        )
+    assert error.value.status == 302
+    assert error.value.url == "https://example.com/one"
+    assert tab.failed_requests == ["req-1"]
+
+
+def test_a_hop_that_never_answered_is_a_failed_connection() -> None:
+    """A redirect to a host that does not resolve got no response of its own."""
+    tab = _FakeTab(
+        content="",
+        href="https://example.com/one",
+        paused_events=[_request_paused("https://gone.example/")],
+        responses=[
+            _redirect_sent(
+                "https://gone.example/",
+                origin_url="https://example.com/one",
+                status=302,
+            ),
+        ],
+    )
+    tab.navigation_error = "net::ERR_NAME_NOT_RESOLVED"
+    with pytest.raises(FetchError) as error:
+        _load_page(_browser_with(tab), "https://example.com/one")
+    assert error.value.status == 0
+    assert error.value.url == "https://example.com/one"
 
 
 def test_a_refused_document_outranks_its_navigation_error() -> None:
@@ -4110,6 +4510,25 @@ def test_pool_shutdown_reaps_process_when_terminate_fails(
     assert process.calls == ["wait:5"]
 
 
+def test_a_closed_pool_still_stops_the_chromes_it_was_asked_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``FetchSession.close`` shuts the pool down first, without ``stop_launched``.
+
+    Measured: every probe that closed its session, then asked the pool to stop
+    the Chrome it launched, left that Chrome running.
+    """
+    launched = _Launched(stuck=False)
+    monkeypatch.setattr(zendriver, "_launched", [launched])
+    pool = BrowserPool()
+    pool.shutdown()
+
+    pool.shutdown(stop_launched=True)
+
+    assert launched.calls == ["terminate", "wait:5"]
+    assert zendriver._launched == []
+
+
 def test_pool_shutdown_leaves_launched_chromes_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4206,6 +4625,46 @@ class _ChromeProcess:
         return -9
 
 
+@pytest.mark.parametrize("scoped", [True, False], ids=["systemd", "no-systemd"])
+def test_shared_chrome_starts_in_a_systemd_scope_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scoped: bool,
+) -> None:
+    """The shared Chrome must outlive the terminal of the process that launched it.
+
+    Measured: Chrome moves only its main process out of its launcher's systemd
+    scope. Closing a terminal stops that scope, killing the zygote, GPU, and
+    renderer processes left in it, and Chrome with them.
+    """
+
+    def systemd_run(argv: Sequence[str]) -> tuple[int, str]:
+        del argv
+        return (0 if scoped else 127), ""
+
+    monkeypatch.setattr(zendriver, "Scoping", partial(Scoping, run=systemd_run))
+    captured: list[list[str]] = []
+
+    def popen(args: list[str], **kwargs: object) -> _ChromeProcess:
+        del kwargs
+        captured.append(args)
+        return _ChromeProcess()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(zendriver, "_port_answers", _answers_on_4242)
+    monkeypatch.setattr(zendriver, "_launched", [])
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(zendriver, "chrome_binary", lambda: "/native/chrome")
+    monkeypatch.setattr("zendriver.core.util.free_port", lambda: 4242)
+
+    zendriver._start_shared_chrome(tmp_path / "profile", headless=True)
+
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--"]
+    assert captured[0][: len(scope) + 1] == (
+        [*scope, "/native/chrome"] if scoped else ["/native/chrome", *captured[0][1:6]]
+    )
+
+
 def test_shared_chrome_attaches_to_a_running_chrome_instead_of_launching(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4291,7 +4750,9 @@ def test_shared_chrome_launches_detached_when_no_chrome_answers(
     # Chrome's sandbox refuses to run as root.
     assert ("--no-sandbox" in args) is (uid == 0)
     assert "--remote-debugging-host=127.0.0.1" in args
-    assert "--disable-site-isolation-trials" in args
+    # Chrome warns "unsupported feature flag" on screen; its Local Network Access
+    # blocks a cross-site frame's private requests without one.
+    assert "--disable-site-isolation-trials" not in args
     # The system-Chrome fallback too: on 2026-12-03 every test launch of stock
     # Chrome raised macOS's keychain dialog on the developer's screen. Linux's
     # keyring prompt is the same class.
