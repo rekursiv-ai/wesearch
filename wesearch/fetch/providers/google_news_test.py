@@ -90,6 +90,38 @@ class TestFetch:
             == "https://news.google.com/rss?hl=en#top"
         )
 
+    @pytest.mark.parametrize(
+        ("url", "own"),
+        [
+            ("https://news.google.com/search?q=ai", True),
+            ("https://news.google.com/articles/a", False),
+        ],
+    )
+    def test_a_rewritten_feed_is_wesearchs_own_request(
+        self,
+        url: str,
+        own: bool,
+    ) -> None:
+        """The caller's transport names how to fetch its page, not the feed."""
+        policy = PolicyParams(transport="zendriver", allow_private_hosts=True)
+        seen: list[RequestParams] = []
+
+        def fake_fetch(
+            target: str,
+            *,
+            request: RequestParams,
+            session: FetchSession | None = None,
+        ) -> bytes:
+            del target, session
+            seen.append(request)
+            return b"<xml/>"
+
+        with patch.object(google_news, "fetch", fake_fetch):
+            google_news.fetch_google_news(url, policy=policy)
+        assert [request.policy for request in seen] == [
+            policy.unpinned() if own else policy,
+        ]
+
     def test_fetch_forwards_policy_request(self) -> None:
         policy = PolicyParams(transport="curl")
         session = FetchSession()

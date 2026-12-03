@@ -15,7 +15,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Mapp
 from html import unescape
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import argparse
@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 import fcntl
 import logging
+import math
 import os
 import re
 import socket
@@ -30,7 +31,6 @@ import subprocess
 import sys
 import threading
 import time
-import warnings
 
 from treekle import from_plain
 
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from concurrent.futures import Future
 
     from zendriver.core import util
+    from zendriver.core.browser import HTTPApi
 
     import zendriver
 
@@ -64,6 +65,7 @@ else:
 
     zendriver = lazy_import("zendriver")  # 214ms.
     util = lazy_import("zendriver.core.util")
+    HTTPApi = lazy_import("zendriver.core.browser", "HTTPApi")
 
 
 __all__ = [
@@ -72,12 +74,16 @@ __all__ = [
     "fetch_zendriver",
     "get_browser_pool",
     "guard_requests",
+    "open_agent_tab",
     "open_window",
+    "page_url",
 ]
 
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+_AGENT_TAB: Final = "about:blank#wesearch-agent"
 
 # Every Chrome this process launched, for :meth:`BrowserPool.shutdown` in tests.
 _launched: list[subprocess.Popen[bytes]] = []
@@ -190,7 +196,8 @@ async def guard_requests(
 ) -> AsyncGenerator[_RequestGuard]:
     """Intercept requests for one operation without taking ownership of its tab.
 
-    Policy refusals abort subresources locally; document refusals fail the operation.
+    Policy refusals abort subresources and iframes locally; a refused page
+    navigation fails the operation.
 
     Args:
       tab: Tab whose actions the caller serializes.
@@ -246,6 +253,39 @@ async def guard_requests(
         await guard.finish()
 
 
+async def page_url(tab: zendriver.Tab) -> str:
+    """Return the URL of the page ``tab`` shows.
+
+    Not ``location.href``: for a failed load, Chrome's error page names itself
+    ``chrome-error://chromewebdata/``, while its history keeps the URL loaded.
+
+    Args:
+      tab: The tab.
+
+    Returns:
+      url: The current history entry's URL.
+
+    """
+    index, entries = await tab.send(zendriver.cdp.page.get_navigation_history())
+    return entries[index].url
+
+
+async def open_agent_tab(browser: zendriver.Browser) -> zendriver.Tab:
+    """Open a blank tab that :func:`open_window` knows is an agent's, not the user's.
+
+    A site loaded in a user's tab is unlocked; one loaded in an agent's is not,
+    or a blocked fetch would lift its own block.
+
+    Args:
+      browser: The connected Chrome.
+
+    Returns:
+      tab: The new tab, at ``about:blank``.
+
+    """
+    return await browser.get(_AGENT_TAB, new_tab=True)
+
+
 def open_window(url: str, *, profile_dir: Path, gate: Gate) -> None:
     """Open ``url`` in a visible Chrome on ``profile_dir``; block until it closes.
 
@@ -269,7 +309,7 @@ def open_window(url: str, *, profile_dir: Path, gate: Gate) -> None:
             try:
                 port = browser.config.port
                 assert isinstance(port, int)
-                pool.run(_close_chrome(port), timeout_sec=30)
+                pool.run(_close_chrome(port, profile_dir=profile_dir), timeout_sec=30)
             except Exception:
                 logger.warning("browser stop failed during interruption", exc_info=True)
             raise
@@ -360,14 +400,8 @@ class BrowserPool:
                 profile_dir,
                 headless=headless,
             )
-            _tolerate_late_cdp_replies()
             try:
-                connected = await zendriver.start(
-                    host="127.0.0.1",
-                    port=port,
-                    browser_connection_timeout=0.5,
-                    browser_connection_max_tries=6,
-                )
+                connected = await _attach(port, profile_dir=profile_dir)
             except Exception as error:
                 raise BrowserUnavailableError(
                     f"Could not attach to Chrome on DevTools port {port}: {error}",
@@ -462,19 +496,9 @@ class BrowserPool:
                 process.kill()
                 process.wait()
 
-    # Under ``-W error`` zendriver's own Deprecation/ResourceWarnings raise inside
-    # its CDP handlers and hang the fetch. This thread runs only zendriver.
     def _run_loop(self) -> None:
-        """Run the pool's loop until :meth:`shutdown`, muting zendriver's warnings."""
-        asyncio.set_event_loop(self._loop)
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                category=DeprecationWarning,
-                module=r"zendriver\..*",
-            )
-            warnings.filterwarnings("ignore", category=ResourceWarning)
-            self._loop.run_forever()
+        """Run the pool's loop until :meth:`shutdown`."""
+        self._loop.run_forever()
 
 
 def main() -> int:
@@ -537,7 +561,8 @@ async def _load(
     navigated = asyncio.Event()
     request_deadline = loop.time() + timeout_sec
 
-    def on_document(event: object, *_unused: object) -> None:
+    # Coroutines, so zendriver runs them on the loop in arrival order, not on threads.
+    async def on_document(event: object, *_unused: object) -> None:
         if (
             isinstance(event, zendriver.cdp.network.ResponseReceived)
             and event.type_ == zendriver.cdp.network.ResourceType.DOCUMENT
@@ -555,13 +580,12 @@ async def _load(
                 ),
             )
 
-    def on_navigated(event: object, *_unused: object) -> None:
+    async def on_navigated(event: object, *_unused: object) -> None:
         if (
             isinstance(event, zendriver.cdp.page.FrameNavigated)
             and event.frame.parent_id is None
         ):
-            # Off-loop: a plain ``set()`` would not wake the waiter.
-            loop.call_soon_threadsafe(navigated.set)
+            navigated.set()
 
     try:
         async with asyncio.timeout(timeout_sec):
@@ -590,8 +614,7 @@ async def _load(
                     ],
                 ),
             )
-        # The marker URL tells ``open_window`` this tab is an agent's, not the user's.
-        tab = await browser.get("about:blank#wesearch-agent", new_tab=True)
+        tab = await open_agent_tab(browser)
         async with contextlib.AsyncExitStack() as stack:
             stack.push_async_callback(_close_tab, tab)
             guard = await stack.enter_async_context(
@@ -608,24 +631,28 @@ async def _load(
             # `zendriver` types ``add_handler`` with a bare Callable, and a stub for
             # the inherited method would blank the rest of ``Connection``.
             register = cast(
-                Callable[[type[object], Callable[..., None]], None],
+                Callable[[type[object], Callable[..., object]], None],
                 tab.add_handler,
             )
+            # `zendriver` enables each handled domain on the tab's next command.
             register(zendriver.cdp.network.ResponseReceived, on_document)
             register(zendriver.cdp.page.FrameNavigated, on_navigated)
             # Tab-wide headers reach cross-origin resources; credentials must not.
             ambient = {
                 k: v for k, v in headers.items() if k.lower() not in ORIGIN_BOUND
             }
-            await tab.send(zendriver.cdp.network.enable())
             if ambient:
                 await tab.send(
                     zendriver.cdp.network.set_extra_http_headers(
                         zendriver.cdp.network.Headers(ambient),
                     ),
                 )
-            await tab.get(url)
-            await tab.wait_for_ready_state("complete")
+            await guard.navigate(url)
+            # zendriver's own 10s default would cut short a load with more budget.
+            await tab.wait_for_ready_state(
+                "complete",
+                timeout=math.ceil(request_deadline - loop.time()),
+            )
             # A challenge's script, and a meta refresh (Google's enablejs page,
             # PyTorch's docs), load the real page after their own load completes;
             # mid-parse that page is an empty <head>, so wait for its ready state
@@ -660,14 +687,15 @@ async def _load(
                     continue
                 try:
                     await asyncio.wait_for(navigated.wait(), timeout=remaining)
+                    left = max(deadline - loop.time(), 0.0)
                     await asyncio.wait_for(
-                        tab.wait_for_ready_state("complete"),
-                        timeout=max(deadline - loop.time(), 0.0),
+                        tab.wait_for_ready_state("complete", timeout=math.ceil(left)),
+                        timeout=left,
                     )
                 except TimeoutError:
                     page = await tab.get_content()
                     break
-            landed = cast(str, await tab.evaluate("document.location.href")) or url
+            landed = await page_url(tab) or url
             host = urlparse(landed).hostname or ""
             jar = {
                 cookie.name: cookie.value or ""
@@ -829,9 +857,26 @@ def _port_answers(port: int) -> bool:
     return True
 
 
-async def _close_chrome(port: int) -> None:
+# `zendriver` hides a headless Chrome's ``HeadlessChrome`` token, and keeps its client
+# hints, only on a connection whose config says headless; attached without, every page
+# and request names the browser headless. The executable is passed because zendriver
+# otherwise searches for one even to attach.
+async def _attach(port: int, *, profile_dir: Path) -> zendriver.Browser:
+    """Connect to the Chrome on DevTools ``port``, which runs on ``profile_dir``."""
+    return await zendriver.start(
+        host="127.0.0.1",
+        port=port,
+        headless=await _read_mode(port),
+        user_data_dir=profile_dir,
+        browser_executable_path=_chrome_executable(),
+        browser_connection_timeout=0.5,
+        browser_connection_max_tries=6,
+    )
+
+
+async def _close_chrome(port: int, *, profile_dir: Path) -> None:
     """Stop the Chrome on DevTools ``port`` and wait until it is gone."""
-    browser = await zendriver.start(host="127.0.0.1", port=port)
+    browser = await _attach(port, profile_dir=profile_dir)
     await browser.stop()
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
@@ -841,30 +886,14 @@ async def _close_chrome(port: int) -> None:
     raise BrowserUnavailableError(f"Chrome on DevTools port {port} did not close.")
 
 
-# A reply arriving after its request timed out raises InvalidStateError in zendriver's
-# listener, which kills it, and the pooled browser then ignores every later fetch.
-def _tolerate_late_cdp_replies() -> None:
-    """Make zendriver drop a CDP reply whose transaction already finished."""
-    # Through the module: patching via the lazy-import proxy misses the class.
-    transaction = cast(
-        "type[_Transaction]",
-        vars(sys.modules[zendriver.Connection.__module__])["Transaction"],
-    )
-    vendor = transaction.__call__
-    if vendor.__module__ == __name__:
-        return
-
-    def call(self: _Transaction, **response: dict[str, object]) -> None:
-        if not self.done():
-            vendor(self, **response)
-
-    transaction.__call__ = call
-
-
-class _Transaction(Protocol):
-    __call__: ClassVar[Callable[..., None]]
-
-    def done(self) -> bool: ...
+def _chrome_executable() -> str:
+    """Return the Chrome to launch, which honors the profile it is given."""
+    executable = _chrome_for_testing() or chrome_binary()
+    if executable is None:
+        raise BrowserUnavailableError(
+            "No Chrome found; install Google Chrome or a non-snap Chromium.",
+        )
+    return executable
 
 
 # On macOS a headless Chrome from the installed bundle receives, and drops, every link
@@ -927,7 +956,7 @@ async def _watch_window(
         info = event.target_info
         if info.type_ != "page" or info.target_id in agent_tabs:
             return
-        if info.url == "about:blank#wesearch-agent" or info.opener_id in agent_tabs:
+        if info.url == _AGENT_TAB or info.opener_id in agent_tabs:
             agent_tabs.add(info.target_id)
             return
         # Re-fired as the title changes; only a new URL is a visit.
@@ -1005,28 +1034,18 @@ def _switch_mode(
             raise BrowserUnavailableError(
                 "Changing shared Chrome mode requires restart=True; tabs will be interrupted.",
             )
-        pool.run(_close_chrome(port), timeout_sec=15)
+        pool.run(_close_chrome(port, profile_dir=profile_dir), timeout_sec=15)
         _start_shared_chrome(profile_dir, headless=headless, restore_session=True)
         return headless, True
 
 
 async def _read_mode(port: int) -> bool:
-    browser = await zendriver.start(
-        host="127.0.0.1",
-        port=port,
-        browser_connection_timeout=0.5,
-        browser_connection_max_tries=6,
+    """Whether the Chrome on DevTools ``port`` runs headless."""
+    version = from_plain(
+        cast(object, await HTTPApi(("127.0.0.1", port)).get("version")),
+        dict[str, str],
     )
-    connection = browser.connection
-    if connection is None:
-        raise BrowserUnavailableError("The browser has no DevTools connection.")
-    try:
-        _, _, _, user_agent, _ = await connection.send(
-            zendriver.cdp.browser.get_version(),
-        )
-        return "HeadlessChrome/" in user_agent
-    finally:
-        await connection.aclose()
+    return "HeadlessChrome/" in version["User-Agent"]
 
 
 def _shared_chrome(profile_dir: Path, *, headless: bool) -> int:
@@ -1043,35 +1062,50 @@ def _start_shared_chrome(
     *,
     headless: bool,
     restore_session: bool = False,
+    error_lines: int = 2,
 ) -> int:
     """Launch Chrome while the caller holds the profile launch lock."""
     profile_dir.mkdir(parents=True, exist_ok=True)
     (profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
-    executable = _chrome_for_testing()
+    executable = _chrome_executable()
     port = util.free_port()
     config = zendriver.Config(
         port=port,
         headless=headless,
         user_data_dir=str(profile_dir),
-        # Chrome's sandbox refuses to run as root.
-        sandbox=os.geteuid() != 0,
-        browser_executable_path=executable or chrome_binary() or "",
-        browser_args=["--use-mock-keychain"] if executable else [],
+        browser_executable_path=executable,
+        browser_args=[
+            # zendriver's defaults disable site-per-process, yet a cross-site frame
+            # still ran in a target of its own, which the tab's request
+            # interception never sees, until this switch too.
+            "--disable-site-isolation-trials",
+            *(["--use-mock-keychain"] if executable == _chrome_for_testing() else []),
+        ],
         host="127.0.0.1",
+        # Headless Chrome otherwise reports an 800x600 screen, which no desktop has.
+        screen=zendriver.Screen(1920, 1080),
     )
+    # A file, not a pipe: the detached Chrome outlives this process, and a pipe
+    # nobody drains would block it once full.
+    log = profile_dir.parent / f".{profile_dir.name}.chrome.log"
     try:
-        # Port zero exposes navigator.webdriver even in headed Chrome.
-        process = subprocess.Popen(  # noqa: S603 -- argv is zendriver's own launch config.
-            [
-                str(config.browser_executable_path),
-                *config(),
-                *(["--restore-last-session"] if restore_session else ["about:blank"]),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        with log.open("wb") as stderr:
+            # Port zero exposes navigator.webdriver even in headed Chrome.
+            process = subprocess.Popen(  # noqa: S603 -- argv is zendriver's own launch config.
+                [
+                    str(config.browser_executable_path),
+                    *config(),
+                    *(
+                        ["--restore-last-session"]
+                        if restore_session
+                        else ["about:blank"]
+                    ),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                start_new_session=True,
+            )
     except OSError as error:
         raise BrowserUnavailableError(f"Could not launch Chrome: {error}") from error
     _launched.append(process)
@@ -1083,8 +1117,10 @@ def _start_shared_chrome(
     deadline = time.monotonic() + budget_sec
     while time.monotonic() < deadline:
         if process.poll() is not None:
+            said = log.read_text(errors="replace").strip().splitlines()[-error_lines:]
             raise BrowserUnavailableError(
-                f"Could not launch Chrome: it exited with code {process.returncode}.",
+                f"Could not launch Chrome: it exited with code {process.returncode}"
+                + (f": {chr(10).join(said)}" if said else "."),
             )
         if _port_answers(port):
             return port
@@ -1139,6 +1175,28 @@ class _RequestGuard:
         self._errors: list[Exception] = []
         self._finished = False
 
+    async def navigate(self, url: str) -> None:
+        """Navigate the tab to ``url``; raise if the navigation failed.
+
+        zendriver's ``Tab.get`` discards Chrome's ``errorText``, so a DNS or
+        network failure would read as Chrome's error page served with success.
+
+        Args:
+          url: Destination.
+
+        Raises:
+          Exception: A request this guard refused, before the failure it caused.
+          FetchError: Chrome could not load ``url`` (status 0, its ``errorText``).
+
+        """
+        _, _, error_text, _ = await self._tab.send(zendriver.cdp.page.navigate(url))
+        # Chrome's name for an empty 4xx/5xx body: the server answered, so its
+        # status, reported by the Network domain, is the outcome.
+        if error_text not in (None, "net::ERR_HTTP_RESPONSE_CODE_FAILURE"):
+            await self.drain()
+            raise FetchError(url, 0, {}, error_text.encode())
+        await self._tab.wait()
+
     async def drain(self) -> None:
         """Wait for pending request replies and raise their first failure.
 
@@ -1182,10 +1240,17 @@ class _RequestGuard:
 
     async def _command(self, event: zendriver.cdp.fetch.RequestPaused) -> object:
         target = event.request.url
-        # Browser-local subresources use no network host; documents remain HTTP(S).
-        if (
-            event.resource_type != zendriver.cdp.network.ResourceType.DOCUMENT
-            and urlsplit(target).scheme in ("chrome-extension", "data", "blob", "about")
+        # A page target's main frame shares its id; an iframe's document is a subresource.
+        page_document = (
+            event.resource_type == zendriver.cdp.network.ResourceType.DOCUMENT
+            and event.frame_id == self._tab.target_id
+        )
+        # Browser-local subresources use no network host; the page remains HTTP(S).
+        if not page_document and urlsplit(target).scheme in (
+            "chrome-extension",
+            "data",
+            "blob",
+            "about",
         ):
             return zendriver.cdp.fetch.continue_request(event.request_id)
         refuse = zendriver.cdp.fetch.fail_request(
@@ -1199,10 +1264,10 @@ class _RequestGuard:
                 allow_private_hosts=self._allow_private_hosts,
             )
         except ValueError as error:
-            if event.resource_type == zendriver.cdp.network.ResourceType.DOCUMENT:
+            if page_document:
                 self._errors.append(error)
             return refuse
-        if event.resource_type == zendriver.cdp.network.ResourceType.DOCUMENT:
+        if page_document:
             is_hop = bool(self._position) and _wire_url(target) != _wire_url(
                 self._position,
             )

@@ -699,9 +699,14 @@ class TestSharedHelpers:
         ):
             pinned_host(url, allow_private_hosts=allow_private_hosts)
 
-    def test_pinned_host_rejects_hostless_public_only_url(self) -> None:
+    @pytest.mark.parametrize("allow_private_hosts", [False, True])
+    def test_pinned_host_rejects_a_hostless_url(
+        self,
+        allow_private_hosts: bool,
+    ) -> None:
+        """Allowed private hosts or not: a hostless URL would connect to localhost."""
         with pytest.raises(ValueError, match="no host"):
-            pinned_host("https:///relative", allow_private_hosts=False)
+            pinned_host("https:///relative", allow_private_hosts=allow_private_hosts)
 
 
 class TestIPv6Bracketing:

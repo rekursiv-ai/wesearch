@@ -23,7 +23,7 @@ import pytest
 from wesearch.chrome.headers import (
     chrome_headers_for_google,
     chrome_identity_headers,
-    chrome_platform,
+    host_platform,
 )
 from wesearch.fetch import (
     ContentParams,
@@ -140,10 +140,7 @@ class TestFetchCurl:
             "POST",
             "https://example.com/path",
             headers={
-                **chrome_identity_headers(
-                    major=major,
-                    platform=chrome_platform("chrome"),
-                ),
+                **chrome_identity_headers(major=major, platform=host_platform()),
                 "Origin": "https://example.com",
                 "X-Test": "yes",
                 "Cache-Control": None,
@@ -186,7 +183,7 @@ class TestFetchCurl:
         target = cc_requests.impersonate.REAL_TARGET_MAP["chrome"]
         expected = chrome_headers_for_google(
             major=int(target.removeprefix("chrome")),
-            platform=chrome_platform(target),
+            platform=host_platform(),
         )
         sent = lower_headers(request.call_args.kwargs)
         if host == "www.google.com":

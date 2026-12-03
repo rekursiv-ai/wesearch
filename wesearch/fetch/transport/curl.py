@@ -13,7 +13,7 @@ import logging
 from wesearch.chrome.headers import (
     chrome_headers_for_host,
     chrome_identity_headers,
-    chrome_platform,
+    host_platform,
 )
 from wesearch.fetch.challenge import classify_http_error
 from wesearch.fetch.common import (
@@ -180,12 +180,12 @@ def _chrome_headers(url: str, method: str) -> dict[str, str]:
     """Return the Chrome headers curl_cffi's impersonation leaves out."""
     target = curl_cffi.requests.impersonate.REAL_TARGET_MAP["chrome"]
     major = int(target.removeprefix("chrome"))
-    platform = chrome_platform(target)
+    platform = host_platform()
     headers = chrome_identity_headers(major=major, platform=platform)
     if method not in ("GET", "HEAD"):
         headers["Origin"] = origin(url)
     return headers | chrome_headers_for_host(
-        urlparse(url).hostname or "",
+        urlparse(url).hostname,
         major=major,
         platform=platform,
     )

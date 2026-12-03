@@ -8,17 +8,18 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeVar
 
 import asyncio
 import base64
-import sys
 
 from treekle import from_plain
+from zendriver.cdp import page
 from zendriver.cdp.page import DomContentEventFired
-from zendriver.core.keys import KeyEvents, KeyModifiers, SpecialKeys
+from zendriver.core.keys import KeyEvents, SpecialKeys
 
 import pytest
 
 from wesearch import browser as api
 from wesearch.fetch.transport import zendriver
 from wesearch.fetch.types import FetchSession
+from wesearch.types.errors import FetchError
 
 
 if TYPE_CHECKING:
@@ -31,13 +32,25 @@ _T = TypeVar("_T")
 
 class _Element:
     def __init__(self) -> None:
-        self.clicked = 0
         self.node_name = "INPUT"
         self.attrs: dict[str, str] = {"type": "email"}
         self.keys: list[SpecialKeys | list[KeyEvents.Payload]] = []
+        self.scripts: list[str] = []
+        self.scrolled = 0
+        # Where the element's box centers on screen; ``None`` when not rendered.
+        self.center: tuple[float, float] | None = (40.0, 12.5)
 
     async def click(self) -> None:
-        self.clicked += 1
+        raise AssertionError("Element.click dispatches an untrusted script click.")
+
+    async def scroll_into_view(self) -> None:
+        self.scrolled += 1
+
+    async def get_position(self) -> SimpleNamespace | None:
+        return None if self.center is None else SimpleNamespace(center=self.center)
+
+    async def apply(self, script: str) -> None:
+        self.scripts.append(script)
 
     async def send_keys(self, key: SpecialKeys | list[KeyEvents.Payload]) -> None:
         self.keys.append(key)
@@ -56,8 +69,10 @@ class _Tab:
         self.ready_handlers: list[Callable[..., object]] = []
         self.image = base64.b64encode(b"png-image").decode()
         self.commands: list[dict[str, object]] = []
+        self.clicks: list[tuple[float, float]] = []
+        # Chrome's ``errorText`` for a navigation that failed, e.g. DNS.
+        self.navigation_error = ""
         self.snapshot: dict[str, object] = {
-            "url": url,
             "title": "Signup",
             "text": "Signup form",
             "elements": [
@@ -71,10 +86,8 @@ class _Tab:
             ],
         }
 
-    async def get(self, url: str) -> _Tab:
-        self.url = url
-        self.snapshot["url"] = url
-        return self
+    async def mouse_click(self, x: float, y: float) -> None:
+        self.clicks.append((x, y))
 
     async def evaluate(self, expression: str) -> object:
         if expression == "document.readyState":
@@ -98,8 +111,24 @@ class _Tab:
         assert selector == "#email"
         return [self.element] * self.matches
 
-    async def send(self, command: Generator[dict[str, object], object, object]) -> None:
-        self.commands.append(next(command))
+    async def send(
+        self,
+        command: Generator[dict[str, object], object, object],
+    ) -> tuple[int, list[page.NavigationEntry]] | None:
+        payload = next(command)
+        if payload["method"] != "Page.getNavigationHistory":
+            self.commands.append(payload)
+            return None
+        # Chrome's history keeps the URL its error page replaced.
+        return 0, [
+            page.NavigationEntry(
+                id_=0,
+                url=self.url,
+                user_typed_url=self.url,
+                title="",
+                transition_type=page.TransitionType.TYPED,
+            ),
+        ]
 
     async def screenshot_b64(self, *, format: str) -> str:
         assert format == "png"
@@ -112,11 +141,14 @@ class _Tab:
 class _Browser:
     def __init__(self) -> None:
         self.tabs: list[_Tab] = [_Tab("existing", "https://example.com/account")]
+        self.opened: list[str] = []
+        self.navigation_error = ""
 
     async def get(self, url: str, *, new_tab: bool) -> _Tab:
         assert new_tab
-        assert url == "about:blank"
+        self.opened.append(url)
         tab = _Tab(f"tab-{len(self.tabs)}", url)
+        tab.navigation_error = self.navigation_error
         self.tabs.append(tab)
         return tab
 
@@ -183,12 +215,24 @@ class _Pool:
         return self.locks.setdefault(tab_id, asyncio.Lock())
 
     @asynccontextmanager
-    async def guard(self, tab: _Tab, **kwargs: object) -> AsyncGenerator[_Pool]:
+    async def guard(self, tab: _Tab, **kwargs: object) -> AsyncGenerator[_Guard]:
         deadline = kwargs["deadline"]
         assert isinstance(deadline, float)
         assert deadline > asyncio.get_running_loop().time()
         self.guard_calls.append({"target": tab.target_id, **kwargs})
-        yield self
+        yield _Guard(tab)
+
+
+class _Guard:
+    """Stands in for the request guard on one tab."""
+
+    def __init__(self, tab: _Tab) -> None:
+        self._tab = tab
+
+    async def navigate(self, url: str) -> None:
+        if self._tab.navigation_error:
+            raise FetchError(url, 0, {}, self._tab.navigation_error.encode())
+        self._tab.url = url
 
     async def drain(self) -> None:
         pass
@@ -324,19 +368,20 @@ def test_navigate_and_close_affect_only_the_named_tab(
     assert not pool.chrome.tabs[0].closed
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
 @pytest.mark.parametrize(
     "kind",
     ["", "text", "search", "tel", "url", "email", "password", "number", "textarea"],
 )
 def test_fill_uses_native_text_input_not_interpolated_javascript(
     driver: tuple[_Pool, FetchSession],
-    monkeypatch: pytest.MonkeyPatch,
-    platform: str,
     kind: str,
 ) -> None:
+    """Fill selects the field's text itself: a select-all shortcut is per-OS.
+
+    Meta+A selects nothing under Chrome on Linux, nor Ctrl+A on macOS, so the
+    typed text was appended to the old value there.
+    """
     pool, session = driver
-    monkeypatch.setattr(sys, "platform", platform)
     element = pool.chrome.tabs[0].element
     element.node_name = "TEXTAREA" if kind == "textarea" else "INPUT"
     element.attrs = {} if kind == "textarea" else {"type": kind}
@@ -353,18 +398,63 @@ def test_fill_uses_native_text_input_not_interpolated_javascript(
         "method": "Input.insertText",
         "params": {"text": payload},
     }
-    assert tab.element.keys[-1] == SpecialKeys.BACKSPACE
-    select_all = tab.element.keys[0]
-    assert isinstance(select_all, list)
-    a_events = [event for event in select_all if event["key"] == "a"]
-    assert [event["type_"] for event in a_events] == ["keyDown", "keyUp"]
-    modifier = KeyModifiers.Meta if sys.platform == "darwin" else KeyModifiers.Ctrl
-    assert a_events[0]["modifiers"] == modifier
-    assert a_events[1]["modifiers"] == 0
-    assert select_all[0]["key"] == ("Meta" if sys.platform == "darwin" else "Control")
-    assert select_all[-2]["modifiers"] == 0
+    assert element.scripts == ["(el) => el.select()"]
+    assert element.keys == [SpecialKeys.BACKSPACE]
     api.browser("fill", tab_id="existing", selector="#email", text="", session=session)
     assert tab.commands[-1] == {"method": "Input.insertText", "params": {"text": ""}}
+
+
+def test_click_is_real_input_at_the_controls_center(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    """A script ``el.click()`` arrives with ``isTrusted`` false, which pages check."""
+    pool, session = driver
+    api.browser("click", tab_id="existing", selector="#email", session=session)
+    tab = pool.chrome.tabs[0]
+    assert tab.element.scrolled == 1
+    assert tab.clicks == [(40.0, 12.5)]
+
+
+def test_click_refuses_a_control_with_no_box(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    pool, session = driver
+    pool.chrome.tabs[0].element.center = None
+    with pytest.raises(api.BrowserError) as caught:
+        api.browser("click", tab_id="existing", selector="#email", session=session)
+    assert str(caught.value) == "Browser click target is not rendered; inspect again."
+    assert not pool.chrome.tabs[0].clicks
+
+
+def test_open_marks_the_tab_as_an_agents(driver: tuple[_Pool, FetchSession]) -> None:
+    """``webrowser`` unlocks each site loaded in a user's tab, never an agent's."""
+    pool, session = driver
+    api.browser("open", url="https://example.com/signup", session=session)
+    assert pool.chrome.opened == ["about:blank#wesearch-agent"]
+
+
+@pytest.mark.parametrize("action", ["open", "navigate"])
+def test_a_failed_navigation_is_reported_not_inspected(
+    driver: tuple[_Pool, FetchSession],
+    action: api.BrowserAction,
+) -> None:
+    """Chrome's own error page for a DNS failure is not the page asked for."""
+    pool, session = driver
+    pool.chrome.navigation_error = "net::ERR_NAME_NOT_RESOLVED"
+    pool.chrome.tabs[0].navigation_error = pool.chrome.navigation_error
+    with pytest.raises(FetchError) as caught:
+        api.browser(
+            action,
+            tab_id="existing" if action == "navigate" else "",
+            url="https://example.com/gone",
+            session=session,
+        )
+    assert caught.value.status == 0
+    assert caught.value.body == b"net::ERR_NAME_NOT_RESOLVED"
+    # A tab the action opened is closed with it; the user's is left alone.
+    assert [tab.closed for tab in pool.chrome.tabs] == (
+        [False, True] if action == "open" else [False]
+    )
 
 
 def test_click_and_press_reach_the_selected_control(
@@ -372,7 +462,7 @@ def test_click_and_press_reach_the_selected_control(
 ) -> None:
     pool, session = driver
     api.browser("click", tab_id="existing", selector="#email", session=session)
-    assert pool.chrome.tabs[0].element.clicked == 1
+    assert pool.chrome.tabs[0].clicks == [(40.0, 12.5)]
     api.browser(
         "press",
         tab_id="existing",
@@ -396,7 +486,7 @@ def test_controls_must_match_exactly_one_element(
         str(caught.value)
         == "Browser selector must match exactly one element; inspect the tab again."
     )
-    assert not pool.chrome.tabs[0].element.clicked
+    assert not pool.chrome.tabs[0].clicks
 
 
 def test_screenshot_returns_bytes_without_writing_a_file(

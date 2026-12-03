@@ -86,8 +86,8 @@ wesearch/
 ├── mcp/             the MCP surface; the only place the mcp SDK is imported
 │   └── server.py    wesearch-mcp, one tool per public function
 ├── chrome/          real-browser fingerprints
-│   ├── headers.py   Chrome request headers (incl. x-browser-validation)
-│   └── useragents.py  vendored, refreshable User-Agent pools
+│   ├── capture.py   finds a usable (non-snap) Chrome
+│   └── headers.py   Chrome request headers (incl. x-browser-validation)
 ├── web.py           fetch_web(...): fetch + provider dispatch + extraction
 ├── profile.py       cross-process per-(egress_ip, domain) cookie jar
 └── scrape.py        get_element_content(html, selector)
