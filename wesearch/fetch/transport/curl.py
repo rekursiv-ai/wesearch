@@ -215,7 +215,7 @@ def _connection(
                 impersonate="chrome",
                 curl_options={
                     curl_cffi.CurlOpt.RESOLVE: [
-                        f"{pin.host}:{port}:{bracket_ipv6(pin.ip)}",
+                        f"{bracket_ipv6(pin.host)}:{port}:{bracket_ipv6(pin.ip)}",
                     ],
                 }
                 if pin is not None

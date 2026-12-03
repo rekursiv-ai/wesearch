@@ -1073,6 +1073,23 @@ class TestSend:
                     )
         assert backend.call_count == 1 + retried
 
+    def test_a_bot_block_is_never_retried(self, session: FetchSession) -> None:
+        """A block is the site refusing this IP; retrying only deepens the ban.
+
+        ``GoogleSorryError`` carries status 0, which reads as a dropped connection.
+        """
+        backend = Mock(
+            side_effect=[GoogleSorryError("flagged", url="https://example.com"), b"ok"],
+        )
+        with patch("wesearch.fetch.fetch.time.sleep"), pytest.raises(GoogleSorryError):
+            _send(
+                "https://example.com",
+                _curl(retry=RetryParams(retries=1)),
+                transport=backend,
+                session=session,
+            )
+        assert backend.call_count == 1
+
     def test_retry_budget_backoff_headers_and_debug_log(
         self,
         session: FetchSession,

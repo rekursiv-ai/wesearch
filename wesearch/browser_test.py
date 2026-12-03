@@ -10,7 +10,7 @@ import asyncio
 import base64
 
 from treekle import from_plain
-from zendriver.cdp import page
+from zendriver.cdp import page, target
 from zendriver.cdp.page import DomContentEventFired
 from zendriver.core.keys import KeyEvents, SpecialKeys
 
@@ -59,8 +59,10 @@ class _Element:
 class _Tab:
     def __init__(self, tab_id: str, url: str) -> None:
         self.target_id = tab_id
-        self.target: SimpleNamespace | None = SimpleNamespace(title="Signup")
+        self.title = "Signup"
+        # zendriver's cached copy, which a long-lived connection lets go stale.
         self.url = url
+        self.live_url = url
         self.closed = False
         self.element = _Element()
         self.matches = 1
@@ -138,11 +140,37 @@ class _Tab:
         self.closed = True
 
 
+class _Connection:
+    """Answers ``Target.getTargets`` with what Chrome holds for each tab."""
+
+    def __init__(self, browser: _Browser) -> None:
+        self._browser = browser
+
+    async def send(
+        self,
+        command: Generator[dict[str, object], object, object],
+    ) -> list[target.TargetInfo]:
+        assert next(command)["method"] == "Target.getTargets"
+        return [
+            target.TargetInfo(
+                target_id=target.TargetID(tab.target_id),
+                type_="page",
+                title=tab.title,
+                url=tab.live_url,
+                attached=True,
+                can_access_opener=False,
+            )
+            for tab in self._browser.tabs
+            if not tab.closed
+        ]
+
+
 class _Browser:
     def __init__(self) -> None:
         self.tabs: list[_Tab] = [_Tab("existing", "https://example.com/account")]
         self.opened: list[str] = []
         self.navigation_error = ""
+        self.connection: _Connection | None = _Connection(self)
 
     async def get(self, url: str, *, new_tab: bool) -> _Tab:
         assert new_tab
@@ -233,6 +261,7 @@ class _Guard:
         if self._tab.navigation_error:
             raise FetchError(url, 0, {}, self._tab.navigation_error.encode())
         self._tab.url = url
+        self._tab.live_url = url
 
     async def page_url(self) -> str:
         return self._tab.url
@@ -348,6 +377,31 @@ def test_tabs_open_and_inspect_keep_the_existing_browser_and_user_tab(
         path == session.profile_dir and headless is False
         for path, headless in pool.attached
     )
+
+
+def test_tabs_report_where_chrome_says_each_tab_is(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    """Measured live: ``tabs`` named a navigated tab by its previous URL."""
+    pool, session = driver
+    pool.chrome.tabs[0].live_url = "https://example.com/moved"
+    listed = api.browser("tabs", session=session)
+    assert [tab.url for tab in listed.tabs] == ["https://example.com/moved"]
+    closed = api.browser("close", tab_id="existing", session=session)
+    assert closed.tab is not None
+    assert closed.tab.url == "https://example.com/moved"
+
+
+def test_a_browser_without_devtools_cannot_list_tabs(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    pool, session = driver
+    pool.chrome.connection = None
+    with pytest.raises(
+        api.BrowserError,
+        match=r"^The browser has no DevTools connection\.$",
+    ):
+        api.browser("tabs", session=session)
 
 
 def test_navigate_and_close_affect_only_the_named_tab(
@@ -519,11 +573,11 @@ def test_inspection_is_bounded(
     assert result.truncated
 
 
-def test_tabs_without_target_metadata_keep_their_identity(
+def test_tabs_without_a_title_keep_their_identity(
     driver: tuple[_Pool, FetchSession],
 ) -> None:
     pool, session = driver
-    pool.chrome.tabs[0].target = None
+    pool.chrome.tabs[0].title = ""
     assert api.browser("tabs", session=session).tabs == (
         api.BrowserTab(tab_id="existing", url="https://example.com/account", title=""),
     )

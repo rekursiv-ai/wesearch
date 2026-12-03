@@ -396,6 +396,14 @@ class TestConnections:
             ["v6.example:443:[2606:4700:20::1]"],
         ]
 
+    def test_an_ipv6_literal_host_is_bracketed(self, session: FetchSession) -> None:
+        """Measured: curl refused ``2606:4700:4700::1111:443:[...]`` with error 49."""
+        with _serve(_response()):
+            fetch_curl("https://[2606:4700:4700::1111]/", session=session)
+        assert list(_resolves(session).values()) == [
+            ["[2606:4700:4700::1111]:443:[2606:4700:4700::1111]"],
+        ]
+
     def test_allowing_private_hosts_skips_the_pin(self, session: FetchSession) -> None:
         with _serve(_response()):
             fetch_curl(

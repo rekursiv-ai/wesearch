@@ -276,6 +276,34 @@ class TestFetch:
         assert seen[1].retry == RetryParams(timeout_sec=30)
         assert seen[2] is session
 
+    @pytest.mark.parametrize(
+        "url",
+        ["http://10.0.0.5/admin", "http://127.0.0.1:8000/", "http://[fc00::1]/"],
+    )
+    def test_a_private_url_never_reaches_the_proxy(self, url: str) -> None:
+        """The proxy cannot reach a private host; sending one only discloses it."""
+        proxied: list[str] = []
+
+        def fake_fetch(
+            url: str,
+            *,
+            request: RequestParams,
+            session: FetchSession | None = None,
+        ) -> bytes:
+            del request, session
+            proxied.append(url)
+            return b"ok"
+
+        with (
+            patch.object(reader_proxy, "fetch", fake_fetch),
+            pytest.raises(ValueError, match="non-public address"),
+        ):
+            reader_proxy.fetch_reader_proxy(
+                url,
+                policy=PolicyParams(allow_private_hosts=True),
+            )
+        assert proxied == []
+
     @pytest.mark.parametrize("value", [" TRUE ", "YeS", "ON"])
     def test_consent_strips_and_casefolds(
         self,

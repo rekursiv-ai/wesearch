@@ -25,7 +25,7 @@ from wesearch.types.errors import FetchError
 
 
 if TYPE_CHECKING:
-    from zendriver import Tab, cdp
+    from zendriver import Browser, Tab, cdp
     from zendriver.core import keys
     from zendriver.core.element import Element
 
@@ -252,7 +252,7 @@ async def _perform(
         async with pool.targets_lock:
             await chrome.update_targets()
             if action == "tabs":
-                return BrowserResult(tabs=tuple(_tab_info(tab) for tab in chrome.tabs))
+                return BrowserResult(tabs=tuple((await _live_tabs(chrome)).values()))
             if action == "open":
                 tab = await zendriver.open_agent_tab(chrome)
             else:
@@ -265,11 +265,11 @@ async def _perform(
                         f"Browser tab {tab_id} not found; list tabs again.",
                     )
         async with pool.tab_lock(str(tab.target_id)):
+            info = (await _live_tabs(chrome))[str(tab.target_id)]
             if action == "close":
-                info = _tab_info(tab)
                 await tab.close()
                 return BrowserResult(tab=info)
-            initial_url = url if action in ("open", "navigate") else str(tab.url)
+            initial_url = url if action in ("open", "navigate") else info.url
             pinned_host(initial_url, allow_private_hosts=False)
             try:
                 async with zendriver.guard_requests(
@@ -287,7 +287,7 @@ async def _perform(
                     await guard.drain()
                     if action == "screenshot":
                         return BrowserResult(
-                            tab=_tab_info(tab),
+                            tab=info,
                             screenshot=await _screenshot(tab),
                         )
                     snapshot = from_plain(
@@ -391,12 +391,21 @@ async def _ready(tab: Tab) -> None:
         remove(cdp.page.DomContentEventFired, on_ready)
 
 
-def _tab_info(tab: Tab) -> BrowserTab:
-    return BrowserTab(
-        tab_id=str(tab.target_id),
-        url=str(tab.url),
-        title=tab.target.title if tab.target is not None else "",
-    )
+# Not zendriver's ``Tab.url``: a long-lived connection's copy goes stale.
+async def _live_tabs(chrome: Browser) -> dict[str, BrowserTab]:
+    """Return each page tab as Chrome holds it, by id."""
+    devtools = chrome.connection
+    if devtools is None:
+        raise BrowserError("The browser has no DevTools connection.")
+    return {
+        str(info.target_id): BrowserTab(
+            tab_id=str(info.target_id),
+            url=info.url,
+            title=info.title,
+        )
+        for info in await devtools.send(cdp.target.get_targets())
+        if info.type_ == "page"
+    }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

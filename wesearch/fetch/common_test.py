@@ -176,10 +176,14 @@ class TestPublicHost:
         with patch("socket.getaddrinfo", return_value=_addrinfo("2606:4700:20::1")):
             assert public_host("v6only.example").ip == "2606:4700:20::1"
 
-    def test_returns_the_bare_host_not_the_netloc(self) -> None:
-        # The transport re-appends any port itself, so a port here doubles it.
-        with patch("socket.getaddrinfo", return_value=_addrinfo("1.2.3.4")):
-            assert public_host("example.com:8443").host == "example.com"
+    def test_resolves_an_ipv6_literal_whole(self) -> None:
+        """Measured: ``2606:4700:4700::1111`` resolved as ``2606``, i.e. 0.0.10.46."""
+        with patch(
+            "socket.getaddrinfo",
+            return_value=_addrinfo("2606:4700:4700::1111"),
+        ) as resolve:
+            assert public_host("2606:4700:4700::1111").ip == "2606:4700:4700::1111"
+        resolve.assert_called_once_with("2606:4700:4700::1111", None)
 
 
 class TestOrigin:
@@ -632,6 +636,13 @@ class TestSharedHelpers:
         assert host_header("example.com", 443, "http") == "example.com:443"
         assert host_header("example.com", None, "https") == "example.com"
 
+    def test_host_header_brackets_an_ipv6_literal(self) -> None:
+        """Measured: Cloudflare answered 403 to ``Host: 2606:4700:4700::1111``."""
+        assert host_header("2606:4700:4700::1111", None, "https") == (
+            "[2606:4700:4700::1111]"
+        )
+        assert host_header("::1", 8443, "https") == "[::1]:8443"
+
     def test_an_unknown_scheme_has_no_default_port(self) -> None:
         assert host_header("example.com", 80, "ftp") == "example.com:80"
         assert origin("ftp://example.com:80/x") == "ftp://example.com:80"
@@ -685,6 +696,13 @@ class TestSharedHelpers:
         assert pin is not None
         assert pin.ip == "8.8.8.8"
         resolve.assert_called_once_with("example.com", None)
+
+    def test_pinned_host_pins_the_bare_host_not_the_netloc(self) -> None:
+        # The transport re-appends any port itself, so a port here doubles it.
+        with patch("socket.getaddrinfo", return_value=_addrinfo("1.2.3.4")):
+            pin = pinned_host("https://Example.com:8443/", allow_private_hosts=False)
+        assert pin is not None
+        assert pin.host == "example.com"
 
     @pytest.mark.parametrize("allow_private_hosts", [False, True])
     @pytest.mark.parametrize("url", ["ftp://example.com/", "file:///etc/passwd"])
