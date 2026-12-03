@@ -294,7 +294,7 @@ async def _perform(
                         cast(object, await tab.evaluate(_INSPECT)),
                         _Snapshot,
                     )
-                    landed = await zendriver.page_url(tab)
+                    landed = await guard.page_url()
                     pinned_host(landed, allow_private_hosts=False)
                     return BrowserResult(
                         tab=BrowserTab(

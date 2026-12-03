@@ -34,6 +34,7 @@ from zendriver import Browser, Tab
 from zendriver.cdp import fetch, network, page, security, target
 from zendriver.core.browser import CookieJar
 from zendriver.core.config import find_executable
+from zendriver.core.connection import ProtocolException
 from zendriver.core.util import free_port
 
 import asyncio_atexit
@@ -83,6 +84,9 @@ def _stub_browser_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("zendriver.core.config.find_executable", find_fake_browser)
     monkeypatch.setattr("zendriver.core.util.free_port", lambda: 4242)
     monkeypatch.setattr(zendriver, "chrome_binary", lambda: "/fake/chrome")
+    # The shared fixture keeps the operator's Chrome for Testing findable, which
+    # would replace the fake on macOS.
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
 
 
 # A fake profile dir; the browser is mocked in every test, so it is never
@@ -92,6 +96,10 @@ _PROFILE = Path("test-profile")
 # Captured at import, before the package's ``offline_dns`` fixture answers every
 # lookup with port 443, which refuses each local DevTools connection.
 _REAL_GETADDRINFO = socket.getaddrinfo
+
+# Captured at import, before ``_stub_browser_discovery`` hides it: the tests of
+# discovery itself, and those that drive a real Chrome, put it back.
+_REAL_CHROME_FOR_TESTING: Final = zendriver._chrome_for_testing
 
 
 @dataclass(slots=True, kw_only=True)
@@ -299,6 +307,13 @@ class _FakeTab:
         method = from_plain(payload.get("method"), str, default="")
         if method == "Page.navigate":
             await self.navigate(from_plain(params["url"], str))
+            # Chrome commits the document after it replies, as a main-frame
+            # FrameNavigated carrying the reply's loader.
+            asyncio.get_running_loop().call_soon(
+                self._dispatch,
+                self.handlers,
+                _main_frame_navigated(),
+            )
             # Chrome's reply: frame, loader, error text, download.
             return ("main", "loader", self.navigation_error, None)
         if method == "Page.getNavigationHistory":
@@ -860,11 +875,11 @@ def test_the_host_policy_reaches_into_cross_site_frames(
     Measured: Chrome ran the frame in its own process, the tab's interception
     never saw its image, and the image reached the refused host.
     """
-    if chrome_binary() is None:
-        pytest.skip("No non-snap Chrome on PATH.")
     monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
     monkeypatch.setattr("zendriver.core.util.free_port", free_port)
     monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
+    _launchable_chrome_or_skip()
     monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
 
     def refuse_pixels(url: str, *, allow_private_hosts: bool) -> object:
@@ -915,12 +930,12 @@ def test_a_headless_fetch_presents_as_ordinary_chrome(
     and keeps the client hints only on a connection told the browser is headless.
     Reddit blocked every fetch until it was.
     """
-    if chrome_binary() is None:
-        pytest.skip("No non-snap Chrome on PATH.")
     # Undo this module's autouse stubs: this test drives a real Chrome.
     monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
     monkeypatch.setattr("zendriver.core.util.free_port", free_port)
     monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
+    _launchable_chrome_or_skip()
     monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -962,11 +977,11 @@ def test_a_real_chrome_fetch_reports_the_page_status(
 
     An empty error body also makes Chrome fail the navigation itself.
     """
-    if chrome_binary() is None:
-        pytest.skip("No non-snap Chrome on PATH.")
     monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
     monkeypatch.setattr("zendriver.core.util.free_port", free_port)
     monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
+    _launchable_chrome_or_skip()
     monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -994,11 +1009,11 @@ def test_the_browser_tool_names_an_error_page_by_its_url(
     tmp_path: Path,
 ) -> None:
     """Measured live: opening an empty 404 failed on scheme ``chrome-error``."""
-    if chrome_binary() is None:
-        pytest.skip("No non-snap Chrome on PATH.")
     monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
     monkeypatch.setattr("zendriver.core.util.free_port", free_port)
     monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
+    _launchable_chrome_or_skip()
     monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1031,9 +1046,23 @@ async def _open_and_read_url(
             initial_url=url,
         ) as guard:
             await guard.navigate(url)
-        return await zendriver.page_url(tab)
+            return await guard.page_url()
     finally:
         await tab.close()
+
+
+# On macOS only Chrome for Testing: the installed Chrome would take the user's link
+# clicks while the test runs (``zendriver._chrome_for_testing``).
+def _launchable_chrome_or_skip(*, platform: str = sys.platform) -> None:
+    """Skip unless a Chrome this test may launch is installed."""
+    if platform == "darwin":
+        if not zendriver._chrome_for_testing():
+            pytest.skip(
+                "No Chrome for Testing; on macOS the installed Chrome would take the"
+                " user's link clicks. Install one: npx playwright install chromium",
+            )
+    elif chrome_binary() is None:
+        pytest.skip("No non-snap Chrome on PATH.")
 
 
 def test_fetch_zendriver_defaults_are_the_fetch_contract() -> None:
@@ -2233,6 +2262,215 @@ async def test_request_guard_keeps_tab_and_other_handlers_for_reuse() -> None:
         )
     assert tab.continued_requests == ["req-1", "req-1"]
     assert [c["method"] for c in tab.wire_commands].count("Fetch.disable") == 2
+    assert tab.handlers == []
+
+
+class _CommitLaterTab(_FakeTab):
+    """Replies to ``Page.navigate`` with its own loader and commits only when told.
+
+    Chrome replies when the navigation is ready to commit; the commit, a main-frame
+    ``FrameNavigated``, follows. The base fake's own commit names its stale loader.
+    """
+
+    def __init__(
+        self,
+        *,
+        loader: str | None,
+        download: bool = False,
+        commit_first: bool = False,
+    ) -> None:
+        super().__init__(content="ok", href="https://public.example/")
+        self.loader = loader
+        self.download = download
+        self.commit_first = commit_first
+
+    @override
+    async def send(self, command: object) -> object:
+        raw = next(command) if isinstance(command, GeneratorType) else None
+        reply = await super().send(_replayed(raw))
+        if _wire(raw).get("method") != "Page.navigate":
+            return reply
+        if self.commit_first and self.loader is not None:
+            # The commit's event reaches the client before the reply does.
+            self.commit(self.loader)
+            for _ in range(4):
+                await asyncio.sleep(0)
+        return ("main", self.loader, None, self.download)
+
+    def commit(self, loader: str, *, parent: str | None = None) -> None:
+        event = _main_frame_navigated()
+        event.frame.loader_id = network.LoaderId(loader)
+        event.frame.parent_id = None if parent is None else page.FrameId(parent)
+        self._dispatch(self.handlers, event)
+
+
+@pytest.mark.asyncio
+async def test_request_guard_navigation_returns_only_once_chrome_commits_it() -> None:
+    """Measured on Chrome 158: history reads failed from the reply to the commit.
+
+    Until the commit Chrome's Page domain tracks the new, inactive frame host, and
+    ``Page.getNavigationHistory`` fails with "Not attached to an active page".
+    """
+    tab = _CommitLaterTab(loader="next")
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        assert guard.commits == 0
+        going = asyncio.create_task(guard.navigate("https://public.example/"))
+        # The base fake commits its stale loader right after the reply: give it
+        # ample turns to arrive, and to end the wait wrongly.
+        for _ in range(32):
+            await asyncio.sleep(0)
+        assert "loader" in guard._committed
+        tab.commit("next", parent="main")
+        for _ in range(32):
+            await asyncio.sleep(0)
+        # Neither the stale loader's commit nor a child frame's ends the wait.
+        assert not going.done()
+        tab.commit("next")
+        await asyncio.wait_for(going, timeout=1)
+        # The stale loader's commit and this one; never the child frame's.
+        assert guard.commits == 2
+    assert tab.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_request_guard_navigation_counts_a_commit_that_lands_before_the_reply() -> (
+    None
+):
+    tab = _CommitLaterTab(loader="next", commit_first=True)
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        await asyncio.wait_for(guard.navigate("https://public.example/"), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_request_guard_navigation_that_never_commits_ends_at_the_deadline() -> (
+    None
+):
+    tab = _CommitLaterTab(loader="next")
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(TimeoutError):
+        async with zendriver.guard_requests(
+            cast(Tab, tab),
+            deadline=started + 0.05,
+        ) as guard:
+            await guard.navigate("https://public.example/")
+    assert loop.time() - started < 1
+
+
+class _DetachedTab(_CommitLaterTab):
+    """Answers a history read as Chrome does between a navigation's reply and commit."""
+
+    def __init__(self, *, message: str = "Not attached to an active page") -> None:
+        super().__init__(loader="next")
+        self.message = message
+        self.detached = True
+        # Set when the navigation finishes: DevTools then lets a renderer's
+        # command through, after it has switched to the committed frame host.
+        self.finished = asyncio.Event()
+        self.evaluated: list[object] = []
+
+    @override
+    async def send(self, command: object) -> object:
+        raw = next(command) if isinstance(command, GeneratorType) else None
+        method = _wire(raw).get("method")
+        if method == "Runtime.evaluate":
+            self.evaluated.append(_wire(raw).get("params"))
+            await self.finished.wait()
+            self.detached = False
+            return None
+        if self.detached and method == "Page.getNavigationHistory":
+            raise ProtocolException({"message": self.message, "code": -32_000})
+        return await super().send(_replayed(raw))
+
+
+def _replayed(raw: object) -> Generator[object]:
+    """Yield a CDP verb's wire dict again, for a fake that already read it."""
+    yield raw
+
+
+def _wire(raw: object) -> dict[str, object]:
+    """Return a CDP verb's wire dict, or an empty one for a command that has none."""
+    return from_plain(raw, dict[str, object], default=dict[str, object]())
+
+
+@pytest.mark.asyncio
+async def test_page_url_reads_the_committed_entry() -> None:
+    tab = _CommitLaterTab(loader="next")
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        assert await guard.page_url() == "https://public.example/"
+
+
+@pytest.mark.asyncio
+async def test_page_url_mid_navigation_reads_once_the_navigation_finishes() -> None:
+    """Measured on Chrome 158: a page's own redirect failed reads in 30 of 30 runs."""
+    tab = _DetachedTab()
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        reading = asyncio.create_task(guard.page_url())
+        # Measured: a read just after the commit's event still failed, so the
+        # commit alone must not end the wait.
+        tab.commit("redirected")
+        for _ in range(32):
+            await asyncio.sleep(0)
+        assert not reading.done()
+        tab.finished.set()
+        assert await asyncio.wait_for(reading, timeout=1) == "https://public.example/"
+    # A script with no effect on the page: only its round trip matters.
+    assert tab.evaluated == [{"expression": "0"}]
+
+
+@pytest.mark.asyncio
+async def test_page_url_raises_any_other_protocol_error() -> None:
+    tab = _DetachedTab(message="Cannot find context with specified id")
+    with pytest.raises(ProtocolException):
+        async with zendriver.guard_requests(
+            cast(Tab, tab),
+            deadline=asyncio.get_running_loop().time() + 1,
+        ) as guard:
+            await guard.page_url()
+
+
+@pytest.mark.asyncio
+async def test_page_url_waits_no_longer_than_the_deadline() -> None:
+    tab = _DetachedTab()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(TimeoutError):
+        async with zendriver.guard_requests(
+            cast(Tab, tab),
+            deadline=started + 0.05,
+        ) as guard:
+            await guard.page_url()
+    assert loop.time() - started < 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("loader", "download"),
+    [(None, False), ("next", True)],
+    ids=["same-document", "download"],
+)
+async def test_request_guard_navigation_that_commits_no_document_returns_at_once(
+    loader: str | None,
+    download: bool,
+) -> None:
+    tab = _CommitLaterTab(loader=loader, download=download)
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        await asyncio.wait_for(guard.navigate("https://public.example/#a"), timeout=1)
 
 
 @pytest.mark.asyncio
@@ -2690,6 +2928,7 @@ def test_load_reports_a_failed_navigation_rather_than_chromes_error_page() -> No
     assert error.value.status == 0
     assert error.value.url == "https://gone.example/"
     assert error.value.body == b"net::ERR_NAME_NOT_RESOLVED"
+    assert error.value.headers == {}
     assert tab.closed
 
 
@@ -4053,22 +4292,22 @@ def test_shared_chrome_launches_detached_when_no_chrome_answers(
     assert ("--no-sandbox" in args) is (uid == 0)
     assert "--remote-debugging-host=127.0.0.1" in args
     assert "--disable-site-isolation-trials" in args
-    assert "--use-mock-keychain" not in args
+    # The system-Chrome fallback too: on 2026-12-03 every test launch of stock
+    # Chrome raised macOS's keychain dialog on the developer's screen. Linux's
+    # keyring prompt is the same class.
+    assert "--use-mock-keychain" in args
+    assert "--password-store=basic" in args
     assert not any(
         a.startswith(("--proxy-server=", "--host-resolver-rules=")) for a in args
     )
     assert len(zendriver._launched) == 1
 
 
-def test_shared_chrome_launches_chrome_for_testing_with_a_mock_keychain(
+def test_shared_chrome_launches_the_chrome_for_testing_it_finds(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Chrome must come from the build that does not claim ``https``.
-
-    Without ``--use-mock-keychain`` Chrome for Testing raises a Safe Storage
-    modal and blocks in startup; stock Chrome keeps its own keychain.
-    """
+    """Chrome must come from the build that does not claim ``https``."""
     profile = tmp_path / "profile"
     captured: list[list[str]] = []
 
@@ -4087,7 +4326,6 @@ def test_shared_chrome_launches_chrome_for_testing_with_a_mock_keychain(
 
     zendriver._shared_chrome(profile, headless=True)
     assert captured[0][0] == "/cache/CfT"
-    assert "--use-mock-keychain" in captured[0]
     assert "--headless=new" in captured[0]
 
 
@@ -4672,18 +4910,86 @@ def _fetch_browser_install(
 
 @pytest.fixture
 def roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
-    """Redirect both download roots, as ``(puppeteer, playwright)``."""
-    puppeteer = tmp_path / "home" / ".cache" / "puppeteer" / "chrome"
-    playwright = tmp_path / "cache" / "ms-playwright"
+    """Point both tools' cache variables at tmp roots, as ``(puppeteer, playwright)``."""
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
+    monkeypatch.setenv("PUPPETEER_CACHE_DIR", str(tmp_path / "puppeteer"))
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "ms-playwright"))
+    return tmp_path / "puppeteer" / "chrome", tmp_path / "ms-playwright"
+
+
+@pytest.mark.parametrize("tool", ["puppeteer", "playwright"])
+def test_an_unset_cache_variable_means_the_tools_own_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tool: str,
+) -> None:
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
+    monkeypatch.delenv("PUPPETEER_CACHE_DIR", raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(zendriver, "cache_dir", lambda: tmp_path / "cache")
-    return puppeteer, playwright
+    root = (
+        tmp_path / "home" / ".cache" / "puppeteer" / "chrome"
+        if tool == "puppeteer"
+        else tmp_path / "cache" / "ms-playwright"
+    )
+    expected = _fetch_browser_install(root, "chromium-1217")
+    assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
+
+
+@pytest.mark.parametrize(("platform", "warned"), [("darwin", True), ("linux", False)])
+def test_a_mac_without_chrome_for_testing_is_warned_of_the_click_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    platform: str,
+    warned: bool,
+) -> None:
+    # The fetch still runs: a miss costs the user's link clicks while Chrome is up,
+    # never the fetch, and the warning names the fix.
+    installed = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(zendriver, "chrome_binary", lambda: installed)
+    with caplog.at_level("WARNING", logger=zendriver.logger.name):
+        assert zendriver._chrome_executable(platform=platform) == installed
+    # It names the Chrome it launched and the command that ends the capture.
+    expected = (
+        f"No Chrome for Testing found: launching {installed}, which takes the links"
+        " you open while it runs. Install one: npx playwright install chromium"
+    )
+    warnings = [record.getMessage() for record in caplog.records]
+    assert warnings == ([expected] if warned else [])
+
+
+@pytest.mark.parametrize(
+    ("platform", "testing", "installed", "skipped"),
+    [
+        ("darwin", "", "/Applications/Google Chrome.app", True),
+        ("darwin", "/cache/CfT", None, False),
+        ("linux", "", "google-chrome", False),
+        ("linux", "", None, True),
+    ],
+    ids=["mac-installed-only", "mac-cft", "linux-chrome", "linux-none"],
+)
+def test_a_real_chrome_test_never_launches_a_macs_installed_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    testing: str,
+    installed: str | None,
+    skipped: bool,
+) -> None:
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: testing)
+    monkeypatch.setattr(sys.modules[__name__], "chrome_binary", lambda: installed)
+    if skipped:
+        with pytest.raises(pytest.skip.Exception):
+            _launchable_chrome_or_skip(platform=platform)
+    else:
+        _launchable_chrome_or_skip(platform=platform)
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_non_macos_hosts_need_no_separate_browser(platform: str) -> None:
     """Linux and Windows keep the ordinary browser -- there is no capture."""
-    assert zendriver._chrome_for_testing(platform=platform) == ""
+    assert _REAL_CHROME_FOR_TESTING(platform=platform) == ""
 
 
 def test_no_install_falls_back_to_zendriver(
@@ -5372,7 +5678,8 @@ def test_main_help_is_exact(
         "usage: webrowser [-h] [url]\n\n"
         "Open a URL in a visible Chrome on the profile the zendriver transport fetches "
         "with, to see what a fetch saw or to log in. Cookies you set persist for later "
-        "fetches. Close the window when done.\n\n"
+        "fetches, readable by anyone who can read the profile directory. Close the "
+        "window when done.\n\n"
         "positional arguments:\n"
         "  url         The URL to open; omit for a blank page.\n\n"
         "options:\n"
