@@ -19,8 +19,12 @@ from wesearch.fetch import (
     RequestParams,
     fetch,
 )
-from wesearch.fetch.challenge import is_wall_title
-from wesearch.types.errors import CloudflareChallengeError, FetchError
+from wesearch.fetch.challenge import is_wall_title, visible_chars
+from wesearch.types.errors import (
+    CloudflareChallengeError,
+    FetchError,
+    PuzzleChallengeError,
+)
 
 
 __all__ = ["fetch_reader_proxy", "third_party_render_allowed"]
@@ -44,6 +48,7 @@ def fetch_reader_proxy(
     *,
     policy: PolicyParams,
     session: FetchSession | None = None,
+    max_wall_text_chars: int = 2_000,
 ) -> bytes:
     """Render ``url`` through the reader proxy; return its markdown bytes.
 
@@ -51,6 +56,8 @@ def fetch_reader_proxy(
       url: The target URL to render.
       policy: How to fetch the proxy.
       session: Connections to reuse; ``None`` uses the process's shared session.
+      max_wall_text_chars: Most visible characters a page the proxy flags as a
+        CAPTCHA may carry and still be the wall rather than the content.
 
     Returns:
       markdown: The proxy's extracted-markdown response bytes.
@@ -71,19 +78,31 @@ def fetch_reader_proxy(
                 b"WESEARCH_ALLOW_THIRD_PARTY_RENDER=1 to allow."
             ),
         )
-    proxy_url = f"https://r.jina.ai/{quote(url, safe=':/')}"
-    key = os.environ.get("JINA_AI_API_KEY", "")
+    proxy_url = f"https://r.jina.ai/{quote(url, safe=':/')}"  # pragma: no mutate[diagnostic-text] -- Letters are never escaped, so a padded safe set quotes alike.
+    key = os.environ.get("JINA_AI_API_KEY") or ""
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     body = fetch(
         proxy_url,
-        request=RequestParams(content=ContentParams(headers=headers), policy=policy),
+        request=RequestParams(
+            content=ContentParams(headers=headers),
+            # The proxy is another URL than the caller's page.
+            policy=policy.unpinned(),
+        ),
         session=session,
     )
     # The proxy reports its own failure inside a 200 body.
-    if re.search(rb"Warning:\s*Target URL returned error \d{3}", body, re.IGNORECASE):
+    if re.search(rb"[Ww]arning:\s*Target URL returned error \d{3}", body):
         raise FetchError(url, 502, {}, body[:200])
     # And renders a wall the target served it as if it were the page (Quora).
     title = re.match(rb"\s*Title:\s*(.*)", body)
     if title is not None and is_wall_title(title[1].decode(errors="replace")):
         raise CloudflareChallengeError(url=url, status=200, body=body[:2000])
+    # Any other wall (Reddit's "Prove your humanity") it flags only with a warning,
+    # which it also puts on a page that merely embeds a CAPTCHA widget.
+    if (
+        re.search(rb"Warning:\s*This page maybe requiring CAPTCHA", body)
+        and visible_chars(body.partition(b"Markdown Content:")[2])
+        <= max_wall_text_chars
+    ):
+        raise PuzzleChallengeError(url=url, status=200, body=body[:2000])
     return body

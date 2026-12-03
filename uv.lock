@@ -360,8 +360,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.16.dev9+g808d1eb8a"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#808d1eb8ae6b19a65a719d915afbf9b7e5cf825d" }
+version = "0.1.16.dev10+g002557396"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#002557396c45c4e887c7d478ffa365e379b3808f" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -2320,8 +2320,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.29.dev11+gf506d1b39"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#f506d1b39f59d2a2e969efeaa1e42c4f695f212f" }
+version = "0.1.29.dev13+gd96a7212d"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#d96a7212db9aba0b2d4694da2d50bc5787e71913" }
 
 [[package]]
 name = "rich"
@@ -3170,7 +3170,6 @@ dev = [
     { name = "basedpyright" },
     { name = "codedoctor", extra = ["coverage", "mutation", "notebook"] },
     { name = "codespell" },
-    { name = "cryptography" },
     { name = "fastjsonschema" },
     { name = "hypothesis" },
     { name = "ipython" },
@@ -3198,7 +3197,6 @@ pre-commit = [
     { name = "basedpyright" },
     { name = "codedoctor", extra = ["coverage", "mutation", "notebook"] },
     { name = "codespell" },
-    { name = "cryptography" },
     { name = "fastjsonschema" },
     { name = "hypothesis" },
     { name = "lxml-stubs" },
@@ -3220,7 +3218,6 @@ stubs = [
     { name = "lxml-stubs" },
 ]
 test = [
-    { name = "cryptography" },
     { name = "fastjsonschema" },
     { name = "hypothesis" },
     { name = "nodejs-wheel-binaries" },
@@ -3268,7 +3265,7 @@ requires-dist = [
     { name = "trafilatura", specifier = ">=2.3.1" },
     { name = "treekle", specifier = ">=0.4.1" },
     { name = "wrapt", specifier = ">=2.5.2" },
-    { name = "zendriver", specifier = ">=0.17.1" },
+    { name = "zendriver", specifier = ">=0.18.0" },
     { name = "zstandard", specifier = ">=0.25.0" },
 ]
 provides-extras = ["cpu", "cu126", "cu128", "cu130", "cu132", "cu134", "mcp"]
@@ -3287,7 +3284,6 @@ dev = [
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "codedoctor", extras = ["coverage", "mutation", "notebook"], git = "https://github.com/rekursiv-ai/codedoctor?branch=main" },
     { name = "codespell", specifier = ">=2.4.3" },
-    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "fastjsonschema", specifier = ">=2.22.2" },
     { name = "hypothesis", specifier = ">=6.170.14" },
     { name = "ipython", specifier = ">=9.18.0" },
@@ -3315,7 +3311,6 @@ pre-commit = [
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "codedoctor", extras = ["coverage", "mutation", "notebook"], git = "https://github.com/rekursiv-ai/codedoctor?branch=main" },
     { name = "codespell", specifier = ">=2.4.3" },
-    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "fastjsonschema", specifier = ">=2.22.2" },
     { name = "hypothesis", specifier = ">=6.170.14" },
     { name = "lxml-stubs", specifier = ">=0.5.1" },
@@ -3335,7 +3330,6 @@ pre-commit = [
 ]
 stubs = [{ name = "lxml-stubs", specifier = ">=0.5.1" }]
 test = [
-    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "fastjsonschema", specifier = ">=2.22.2" },
     { name = "hypothesis", specifier = ">=6.170.14" },
     { name = "nodejs-wheel-binaries", specifier = ">=24.19.0" },

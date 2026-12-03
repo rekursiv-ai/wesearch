@@ -15,7 +15,6 @@ import asyncio
 import base64
 import binascii
 import math
-import sys
 
 from treekle import from_plain
 
@@ -255,7 +254,7 @@ async def _perform(
             if action == "tabs":
                 return BrowserResult(tabs=tuple(_tab_info(tab) for tab in chrome.tabs))
             if action == "open":
-                tab = await chrome.get("about:blank", new_tab=True)
+                tab = await zendriver.open_agent_tab(chrome)
             else:
                 tab = next(
                     (tab for tab in chrome.tabs if str(tab.target_id) == tab_id),
@@ -281,7 +280,7 @@ async def _perform(
                     deadline=deadline,
                 ) as guard:
                     if action in ("open", "navigate"):
-                        await tab.get(url)
+                        await guard.navigate(url)
                     elif action in ("click", "fill", "press"):
                         await _control(tab, action, selector, text, key)
                     await _ready(tab)
@@ -295,11 +294,12 @@ async def _perform(
                         cast(object, await tab.evaluate(_INSPECT)),
                         _Snapshot,
                     )
-                    pinned_host(snapshot.url, allow_private_hosts=False)
+                    landed = await zendriver.page_url(tab)
+                    pinned_host(landed, allow_private_hosts=False)
                     return BrowserResult(
                         tab=BrowserTab(
                             tab_id=str(tab.target_id),
-                            url=snapshot.url,
+                            url=landed,
                             title=snapshot.title,
                         ),
                         text=snapshot.text[:max_chars],
@@ -326,11 +326,21 @@ async def _control(
         )
     element = elements[0]
     if action == "click":
-        await element.click()
+        await _click(tab, element)
     elif action == "fill":
         await _fill(tab, element, text)
     else:
         await element.send_keys(keys.SpecialKeys[_KEY_NAMES[key]])
+
+
+# Not ``Element.click``: it flashes a dot on the page and clicks from a script,
+# which pages read as ``isTrusted`` false.
+async def _click(tab: Tab, element: Element) -> None:
+    await element.scroll_into_view()
+    position = await element.get_position()
+    if position is None:
+        raise BrowserError("Browser click target is not rendered; inspect again.")
+    await tab.mouse_click(*position.center)
 
 
 async def _fill(tab: Tab, element: Element, text: str) -> None:
@@ -342,14 +352,9 @@ async def _fill(tab: Tab, element: Element, text: str) -> None:
         not in ("", "text", "search", "tel", "url", "email", "password", "number")
     ):
         raise BrowserError("Fill requires an editable text input or textarea.")
-    modifier = (
-        keys.KeyModifiers.Meta if sys.platform == "darwin" else keys.KeyModifiers.Ctrl
-    )
-    await element.send_keys(
-        keys.KeyEvents("a", modifiers=modifier).to_cdp_events(
-            keys.KeyPressEvent.DOWN_AND_UP,
-        ),
-    )
+    # Not a select-all shortcut: Chrome binds it per OS, so either one leaves the
+    # old text on some host.
+    await element.apply("(el) => el.select()")
     await element.send_keys(keys.SpecialKeys.BACKSPACE)
     await tab.send(cdp.input_.insert_text(text))
 
@@ -396,7 +401,6 @@ def _tab_info(tab: Tab) -> BrowserTab:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _Snapshot:
-    url: str
     title: str
     text: str
     elements: tuple[BrowserElement, ...]
@@ -439,5 +443,5 @@ _INSPECT: Final = r"""(() => {
     }));
   const body = document.body ? document.body.cloneNode(true) : document.createElement('div');
   body.querySelectorAll('input,textarea,script,style,noscript').forEach(el => el.remove());
-  return { url: location.href, title: document.title, text: body.textContent || '', elements };
+  return { title: document.title, text: body.textContent || '', elements };
 })()"""

@@ -20,7 +20,7 @@ from wesearch.chrome.headers import (
 )
 from wesearch.fetch.transport.stdlib import (
     _connect,
-    _PinnedHTTPSConnection,
+    _VerifiedHTTPSConnection,
     fetch_stdlib,
 )
 from wesearch.fetch.types import ValidatedHost
@@ -132,11 +132,8 @@ def test_a_post_forwards_its_body_headers_and_navigation_policy(
     conn = _Conn(_response())
     with (
         patch("wesearch.fetch.transport.stdlib._connect", return_value=conn) as opened,
-        patch("wesearch.fetch.transport.stdlib.chrome_platform", return_value="macOS"),
-        patch(
-            "wesearch.fetch.transport.stdlib.newest_chrome_major",
-            return_value=151,
-        ) as newest,
+        patch("wesearch.fetch.transport.stdlib.host_platform", return_value="macOS"),
+        patch("wesearch.fetch.transport.stdlib.STABLE_CHROME_MAJOR", 151),
         patch(
             "wesearch.fetch.transport.stdlib.chrome_navigation_headers",
             wraps=chrome_navigation_headers,
@@ -186,7 +183,6 @@ def test_a_post_forwards_its_body_headers_and_navigation_policy(
     assert "x-ignore" not in sent
     assert navigation.call_args.kwargs["method"] == "POST"
     assert opened.call_args.kwargs["ip"] == ""
-    newest.assert_called_once_with("macOS")
     expected = chrome_headers_for_google(major=151, platform="macOS")
     if host == "www.google.com":
         assert {name: sent[name] for name in expected} == expected
@@ -356,8 +352,8 @@ def test_a_slow_body_fails_at_the_deadline_not_per_read() -> None:
     clock = [0.0]
 
     def trickle(amt: int | None) -> bytes:
-        assert isinstance(amt, int)
-        assert amt > 0
+        # Bounded: a read to end of file would block past every deadline.
+        assert amt == 65_536
         clock[0] += 4.0
         return b"x"
 
@@ -490,7 +486,7 @@ def test_a_pinned_https_connection_verifies_the_hostname() -> None:
         ip="2606:4700::1",
         connect_timeout_sec=1.0,
     )
-    assert isinstance(conn, _PinnedHTTPSConnection)
+    assert isinstance(conn, _VerifiedHTTPSConnection)
     assert (conn.host, conn.port) == ("2606:4700::1", 8443)
     assert conn.timeout == 1.0
     assert conn._hostname == "example.com"
@@ -512,12 +508,33 @@ def test_a_pinned_http_connection_dials_the_ip() -> None:
 def test_an_unpinned_connection_dials_the_hostname() -> None:
     https = _connect("https", "example.com", port=8443, ip="", connect_timeout_sec=5.0)
     http = _connect("http", "example.com", port=8080, ip="", connect_timeout_sec=5.0)
-    assert type(https) is client.HTTPSConnection
+    assert isinstance(https, _VerifiedHTTPSConnection)
     assert (https.host, https.port) == ("example.com", 8443)
     assert https.timeout == 5.0
+    assert https._hostname == "example.com"
     assert type(http) is client.HTTPConnection
     assert (http.host, http.port) == ("example.com", 8080)
     assert http.timeout == 5.0
+
+
+@pytest.mark.parametrize("ip", ["", "93.184.216.34"])
+def test_https_verifies_certificates_even_when_python_defaults_do_not(ip: str) -> None:
+    """``PYTHONHTTPSVERIFY=0`` swaps in an unverified default; a fetch must not follow."""
+    with patch.object(
+        ssl,
+        "_create_default_https_context",
+        ssl._create_unverified_context,
+    ):
+        conn = _connect(
+            "https",
+            "example.com",
+            port=None,
+            ip=ip,
+            connect_timeout_sec=1.0,
+        )
+    assert isinstance(conn, _VerifiedHTTPSConnection)
+    assert conn.context.verify_mode == ssl.CERT_REQUIRED
+    assert conn.context.check_hostname
 
 
 def test_the_pinned_connection_wraps_its_socket_for_the_hostname() -> None:
@@ -536,7 +553,7 @@ def test_the_pinned_connection_wraps_its_socket_for_the_hostname() -> None:
         patch.object(client.HTTPConnection, "connect", connect),
         patch.object(context, "wrap_socket", return_value=wrapped) as wrap,
     ):
-        conn = _PinnedHTTPSConnection(
+        conn = _VerifiedHTTPSConnection(
             "93.184.216.34",
             port=None,
             hostname="example.com",

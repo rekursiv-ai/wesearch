@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, cast, final, override
@@ -235,6 +235,19 @@ class PolicyParams:
     transport: Transport = "auto"
     extractor: Extractor = "html2text"
     allow_private_hosts: bool = False
+
+    def unpinned(self) -> PolicyParams:
+        """Return this policy for a request wesearch makes on its own behalf.
+
+        ``transport`` names how to fetch the caller's URL; a site provider's API
+        call, feed, or the reader proxy picks its own (``auto``). Every other
+        field, trust included, still holds.
+
+        Returns:
+          policy: This policy with ``transport`` set to ``auto``.
+
+        """
+        return replace(self, transport="auto")
 
     @classmethod
     def field_default[T](cls, name: str, kind: type[T] | object = object) -> T:

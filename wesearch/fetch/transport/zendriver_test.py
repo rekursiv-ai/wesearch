@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import GeneratorType, MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, ClassVar, Final, cast, override
+from typing import TYPE_CHECKING, BinaryIO, ClassVar, Final, cast, override
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import urlsplit
 
 import asyncio
 import contextlib
@@ -26,17 +28,19 @@ import subprocess
 import sys
 import threading
 import time
-import warnings
 
 from treekle import from_plain
 from zendriver import Browser, Tab
 from zendriver.cdp import fetch, network, page, security, target
 from zendriver.core.browser import CookieJar
-from zendriver.core.connection import Transaction
+from zendriver.core.config import find_executable
+from zendriver.core.util import free_port
 
 import asyncio_atexit
 import pytest
 
+from wesearch.chrome.capture import chrome_binary
+from wesearch.fetch.common import pinned_host
 from wesearch.fetch.gate import FileGate, GatePolicy
 from wesearch.fetch.session import default_session
 from wesearch.fetch.transport import zendriver
@@ -78,18 +82,16 @@ def _stub_browser_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     # A string target: `zendriver` names this package's transport module here.
     monkeypatch.setattr("zendriver.core.config.find_executable", find_fake_browser)
     monkeypatch.setattr("zendriver.core.util.free_port", lambda: 4242)
-    monkeypatch.setattr(zendriver, "chrome_binary", lambda: None)
+    monkeypatch.setattr(zendriver, "chrome_binary", lambda: "/fake/chrome")
 
 
 # A fake profile dir; the browser is mocked in every test, so it is never
 # touched on disk.
 _PROFILE = Path("test-profile")
 
-# Captured at IMPORT, which is the only moment it is still reachable: arming is
-# class-wide and permanent, and earlier tests in this module launch browsers, so
-# a test that read ``Transaction.__call__`` at call time would restore the guard
-# it means to remove and assert nothing.
-_VENDOR_TRANSACTION_CALL = Transaction[object].__call__
+# Captured at import, before the package's ``offline_dns`` fixture answers every
+# lookup with port 443, which refuses each local DevTools connection.
+_REAL_GETADDRINFO = socket.getaddrinfo
 
 
 @dataclass(slots=True, kw_only=True)
@@ -203,6 +205,8 @@ class _FakeTab:
         self.target_id = _TAB_ID
         self.closed = False
         self.navigations: list[str] = []
+        # Chrome's ``errorText`` for a navigation that failed, e.g. DNS.
+        self.navigation_error: str | None = None
         self.commands: list[object] = []
         self.handlers: list[Callable[[object], object]] = []
         self.paused_handlers: list[Callable[[object], object]] = []
@@ -250,7 +254,15 @@ class _FakeTab:
 
     def pause_request(self, event: object) -> None:
         """Deliver intercepted requests using zendriver's async callback dispatch."""
-        for handler in self.paused_handlers:
+        self._dispatch(self.paused_handlers, event)
+
+    def _dispatch(
+        self,
+        handlers: list[Callable[[object], object]],
+        event: object,
+    ) -> None:
+        """Run a coroutine handler as a task, as zendriver's listener does."""
+        for handler in handlers:
             result = handler(event)
             if inspect.iscoroutine(result):
                 task = asyncio.create_task(result)
@@ -262,17 +274,16 @@ class _FakeTab:
         if self._index + 1 < len(self._documents):
             self._index += 1
         self._is_parsing = self._parsing is not None
-        for handler in self.handlers:
-            handler(_main_frame_navigated())
+        self._dispatch(self.handlers, _main_frame_navigated())
 
-    async def send(self, command: object) -> None:
+    async def send(self, command: object) -> object:
         self.commands.append(command)
         # A CDP verb is a generator yielding its wire dict; reading that dict is
         # how the fake records the REAL decision (method + request id) rather
         # than trusting the transport's own account of what it sent.
         raw = next(command, None) if isinstance(command, GeneratorType) else None
         if not isinstance(raw, dict):
-            return
+            return None
         # ``read`` rather than a bare ``.get`` ladder: the CDP verbs are
         # unstubbed, so their wire dict arrives as ``dict[Unknown, Unknown]``
         # and every read off it is partially unknown.
@@ -280,24 +291,42 @@ class _FakeTab:
         # Kept: a generator is single-use, so a test that re-reads ``commands``
         # would find every one exhausted by this very inspection.
         self.wire_commands.append(payload)
-        request_id = from_plain(
-            from_plain(
-                payload.get("params"),
-                dict[str, object],
-                default=dict[str, object](),
-            ).get("requestId"),
-            str,
-            default="",
+        params = from_plain(
+            payload.get("params"),
+            dict[str, object],
+            default=dict[str, object](),
         )
-        if not request_id:
-            return
         method = from_plain(payload.get("method"), str, default="")
-        if method == "Fetch.continueRequest":
+        if method == "Page.navigate":
+            await self.navigate(from_plain(params["url"], str))
+            # Chrome's reply: frame, loader, error text, download.
+            return ("main", "loader", self.navigation_error, None)
+        if method == "Page.getNavigationHistory":
+            return 0, [
+                page.NavigationEntry(
+                    id_=0,
+                    url=self._href,
+                    user_typed_url=self._href,
+                    title="",
+                    transition_type=page.TransitionType.TYPED,
+                ),
+            ]
+        request_id = from_plain(params.get("requestId"), str, default="")
+        if method == "Fetch.continueRequest" and request_id:
             self.continued_requests.append(request_id)
-        elif method == "Fetch.failRequest":
+        elif method == "Fetch.failRequest" and request_id:
             self.failed_requests.append(request_id)
+        return None
+
+    async def wait(self) -> None:
+        """Stand in for zendriver's wait for the listener to go idle."""
 
     async def get(self, url: str) -> _FakeTab:
+        await self.navigate(url)
+        return self
+
+    async def navigate(self, url: str) -> None:
+        """Load ``url`` as Chrome does: deliver its paused requests and responses."""
         self.navigations.append(url)
         if not self._href:
             self._href = url
@@ -309,8 +338,7 @@ class _FakeTab:
             self.pause_request(event)
         self._paused_events = []
         for event in self._responses:
-            for handler in self.response_handlers:
-                handler(event)
+            self._dispatch(self.response_handlers, event)
         self._responses = []
         # Drained by yielding, never by sleeping: the guard's reply crosses two
         # scheduler stages (``call_soon_threadsafe``, then the task it creates),
@@ -318,7 +346,6 @@ class _FakeTab:
         # up -- a wall-clock wait spends half of it and times the fetch out.
         for _ in range(4):
             await asyncio.sleep(0)
-        return self
 
     async def wait_for_ready_state(
         self,
@@ -328,10 +355,6 @@ class _FakeTab:
         del until, timeout
         self._is_parsing = False  # Parsing finished; the full document is up.
         return True
-
-    async def evaluate(self, expr: str) -> str:
-        assert expr == "document.location.href"
-        return self._href
 
     async def get_content(self) -> str:
         self.content_reads += 1
@@ -774,6 +797,243 @@ def test_fetch_zendriver_reports_a_run_timeout_as_status_zero(
     assert error.value.status == 0
     assert error.value.headers == {}
     assert isinstance(error.value.__cause__, TimeoutError)
+
+
+class _EchoUserAgent(BaseHTTPRequestHandler):
+    """Serve a page naming the User-Agent header and what its script sees."""
+
+    def do_GET(self) -> None:
+        if self.path == "/empty404":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        header = self.headers.get("User-Agent", "")
+        body = (
+            f"<html><body><p id=header>{header}</p><p id=script></p><script>"
+            "document.getElementById('script').textContent = navigator.userAgent"
+            " + ' brands=' + navigator.userAgentData.brands.length"
+            " + ' screen=' + screen.width + 'x' + screen.height"
+            "</script></body></html>"
+        ).encode()
+        self.send_response(404 if self.path == "/missing" else 200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+
+class _CrossSiteFrames(BaseHTTPRequestHandler):
+    """Serve a page framing another site, whose frame loads an image."""
+
+    served: ClassVar[list[str]] = []
+    inner: ClassVar[str] = ""
+
+    def do_GET(self) -> None:
+        self.served.append(f"{self.headers.get('Host', '')}{self.path}")
+        body = {
+            "/": f'<html><body>outer<iframe src="{self.inner}/frame"></iframe></body></html>',
+            "/frame": '<html><body>inner<img src="/pixel"></body></html>',
+        }.get(self.path, "x").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+
+@pytest.mark.browser_zendriver
+def test_the_host_policy_reaches_into_cross_site_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A cross-site frame's own requests must pass the same host check.
+
+    Measured: Chrome ran the frame in its own process, the tab's interception
+    never saw its image, and the image reached the refused host.
+    """
+    if chrome_binary() is None:
+        pytest.skip("No non-snap Chrome on PATH.")
+    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
+    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
+    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
+
+    def refuse_pixels(url: str, *, allow_private_hosts: bool) -> object:
+        if urlsplit(url).path == "/pixel":
+            raise ValueError(f"refused {url}")
+        return pinned_host(url, allow_private_hosts=allow_private_hosts)
+
+    monkeypatch.setattr("wesearch.fetch.transport.zendriver.pinned_host", refuse_pixels)
+    monkeypatch.setattr(_CrossSiteFrames, "served", [])
+    outer = ThreadingHTTPServer(("127.0.0.1", 0), _CrossSiteFrames)
+    inner = ThreadingHTTPServer(("127.0.0.2", 0), _CrossSiteFrames)
+    monkeypatch.setattr(
+        _CrossSiteFrames,
+        "inner",
+        f"http://127.0.0.2:{inner.server_port}",
+    )
+    threads = [
+        threading.Thread(target=server.serve_forever, daemon=True)
+        for server in (outer, inner)
+    ]
+    for thread in threads:
+        thread.start()
+    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
+    try:
+        zendriver.fetch_zendriver(
+            f"http://127.0.0.1:{outer.server_port}/",
+            allow_private_hosts=True,
+            session=session,
+        )
+    finally:
+        session.close()
+        for server in (outer, inner):
+            server.shutdown()
+        for thread in threads:
+            thread.join()
+    assert f"127.0.0.2:{inner.server_port}/frame" in _CrossSiteFrames.served
+    assert f"127.0.0.2:{inner.server_port}/pixel" not in _CrossSiteFrames.served
+
+
+@pytest.mark.browser_zendriver
+def test_a_headless_fetch_presents_as_ordinary_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Pages and servers must not see ``HeadlessChrome`` from the shared Chrome.
+
+    wesearch launches Chrome itself, then attaches; zendriver removes the token
+    and keeps the client hints only on a connection told the browser is headless.
+    Reddit blocked every fetch until it was.
+    """
+    if chrome_binary() is None:
+        pytest.skip("No non-snap Chrome on PATH.")
+    # Undo this module's autouse stubs: this test drives a real Chrome.
+    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
+    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
+    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
+    try:
+        page = zendriver.fetch_zendriver(
+            f"http://127.0.0.1:{server.server_port}/",
+            allow_private_hosts=True,
+            session=session,
+        ).decode()
+    finally:
+        session.close()
+        server.shutdown()
+        thread.join()
+    header = re.search(r"<p id=\"header\">(.*?)</p>", page)
+    script = re.search(r"<p id=\"script\">(.*?)</p>", page)
+    assert header is not None, page
+    assert script is not None, page
+    assert "Chrome/" in header[1]
+    assert "HeadlessChrome" not in header[1]
+    assert "HeadlessChrome" not in script[1]
+    assert "brands=0" not in script[1]
+    # Headless Chrome's own 800x600 screen is a tell of its own. Width, not an
+    # exact size: a host's ``--force-device-scale-factor`` scales the CSS pixels.
+    screen = re.search(r"screen=(\d+)x\d+", script[1])
+    assert screen is not None, script[1]
+    assert int(screen[1]) >= 1280, script[1]
+
+
+@pytest.mark.browser_zendriver
+@pytest.mark.parametrize("path", ["/missing", "/empty404"])
+def test_a_real_chrome_fetch_reports_the_page_status(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    path: str,
+) -> None:
+    """The status comes from Network events, which only an enabled domain sends.
+
+    An empty error body also makes Chrome fail the navigation itself.
+    """
+    if chrome_binary() is None:
+        pytest.skip("No non-snap Chrome on PATH.")
+    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
+    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
+    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
+    try:
+        with pytest.raises(FetchError) as error:
+            zendriver.fetch_zendriver(
+                f"http://127.0.0.1:{server.server_port}{path}",
+                allow_private_hosts=True,
+                session=session,
+            )
+    finally:
+        session.close()
+        server.shutdown()
+        thread.join()
+    assert error.value.status == 404
+    # Not ``chrome-error://chromewebdata/``, where Chrome shows an empty one.
+    assert error.value.url == f"http://127.0.0.1:{server.server_port}{path}"
+
+
+@pytest.mark.browser_zendriver
+def test_the_browser_tool_names_an_error_page_by_its_url(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Measured live: opening an empty 404 failed on scheme ``chrome-error``."""
+    if chrome_binary() is None:
+        pytest.skip("No non-snap Chrome on PATH.")
+    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
+    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
+    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
+    url = f"http://127.0.0.1:{server.server_port}/empty404"
+    pool = zendriver.get_browser_pool(session)
+    try:
+        landed = pool.run(_open_and_read_url(pool, session, url), timeout_sec=60)
+    finally:
+        session.close()
+        server.shutdown()
+        thread.join()
+    assert landed == url
+
+
+async def _open_and_read_url(
+    pool: zendriver.BrowserPool,
+    session: FetchSession,
+    url: str,
+) -> str:
+    """Load ``url`` in an agent tab as the browser tool does; return its page URL."""
+    browser = await pool.browser(session.profile_dir, headless=True)
+    tab = await zendriver.open_agent_tab(browser)
+    try:
+        async with zendriver.guard_requests(
+            tab,
+            deadline=asyncio.get_running_loop().time() + 30,
+            allow_private_hosts=True,
+            initial_url=url,
+        ) as guard:
+            await guard.navigate(url)
+        return await zendriver.page_url(tab)
+    finally:
+        await tab.close()
 
 
 def test_fetch_zendriver_defaults_are_the_fetch_contract() -> None:
@@ -1298,12 +1558,12 @@ def test_a_failing_tab_close_does_not_mask_the_fetch_it_cleans_up_after() -> Non
 class _WedgedTab(_FakeTab):
     """A tab whose navigation AND close both never return.
 
-    Models one wedged CDP connection: ``Tab.get`` waits on a load event that
+    Models one wedged CDP connection: ``Page.navigate`` waits on a reply that
     never arrives, and ``Tab.close`` then awaits a reply with no ceiling.
     """
 
     @override
-    async def get(self, url: str) -> _FakeTab:
+    async def navigate(self, url: str) -> None:
         self.navigations.append(url)
         await asyncio.Event().wait()
         raise AssertionError("The navigation was never cancelled.")
@@ -1572,6 +1832,7 @@ def _request_paused(
     *,
     request_id: str = "req-1",
     resource_type: network.ResourceType = network.ResourceType.DOCUMENT,
+    frame: str = _TAB_ID,
 ) -> fetch.RequestPaused:
     """Return a real ``RequestPaused``, by default for a main-frame document."""
     request = network.Request(
@@ -1584,7 +1845,7 @@ def _request_paused(
     return fetch.RequestPaused(
         request_id=fetch.RequestId(request_id),
         request=request,
-        frame_id=page.FrameId("main"),
+        frame_id=page.FrameId(frame),
         resource_type=resource_type,
         response_error_reason=None,
         response_status_code=None,
@@ -1788,7 +2049,12 @@ class TestBrowserHonorsPrivateHostsPerHop:
     def test_no_extra_headers_are_installed_without_ambient_headers(self) -> None:
         tab = self._run(_FakeBrowser(), headers={"Authorization": "x"})
         methods = [c["method"] for c in tab.wire_commands]
-        assert methods == ["Fetch.enable", "Network.enable", "Fetch.disable"]
+        assert methods == [
+            "Fetch.enable",
+            "Page.navigate",
+            "Page.getNavigationHistory",
+            "Fetch.disable",
+        ]
 
     def test_private_redirect_target_is_refused_before_it_is_fetched(self) -> None:
         browser = _FakeBrowser(
@@ -1910,6 +2176,34 @@ class TestBrowserHonorsPrivateHostsPerHop:
         tab = self._run(browser, max_redirects=1)
         assert tab.continued_requests == ["hop-1"]
         assert tab.failed_requests == ["hop-2"]
+
+    def test_an_iframe_document_is_not_a_hop(self) -> None:
+        """An iframe loads beside the page; it does not move the page.
+
+        Measured live: a page with one cross-site iframe reported the iframe's URL
+        to ``on_redirect`` and spent a redirect on it.
+        """
+        browser = _FakeBrowser(
+            paused_events=[
+                _request_paused("https://ads.example/frame", frame="iframe-1"),
+            ],
+        )
+        seen: list[str] = []
+        tab = self._run(browser, on_redirect=seen.append, max_redirects=0)
+        assert seen == []
+        assert tab.continued_requests == ["req-1"]
+        assert tab.failed_requests == []
+
+    def test_a_refused_iframe_is_blocked_without_failing_the_page(self) -> None:
+        """A private iframe is refused like any subresource; the page still loads."""
+        browser = _FakeBrowser(
+            paused_events=[
+                _request_paused("http://127.0.0.1:1/router", frame="iframe-1"),
+            ],
+        )
+        tab = self._run(browser)
+        assert tab.failed_requests == ["req-1"]
+        assert tab.continued_requests == []
 
     def test_interception_covers_every_resource_type(self) -> None:
         """Subresources must not reach private hosts before policy validation."""
@@ -2043,6 +2337,20 @@ async def test_request_guard_allows_browser_local_subresources(url: str) -> None
     assert not tab.failed_requests
     assert _continue_override(tab) is None
     assert hops == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["about:srcdoc", "data:text/html,ad"])
+async def test_request_guard_allows_browser_local_iframes(url: str) -> None:
+    tab = _FakeTab(content="ok", href="https://public.example/")
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+        initial_url="https://public.example/",
+    ):
+        tab.pause_request(_request_paused(url, frame="iframe-1"))
+    assert tab.continued_requests == ["req-1"]
+    assert not tab.failed_requests
 
 
 @pytest.mark.asyncio
@@ -2355,7 +2663,7 @@ def test_guard_ignores_events_other_than_paused_requests() -> None:
 def test_load_closes_the_tab_when_loading_fails() -> None:
     class _RefusingTab(_FakeTab):
         @override
-        async def get(self, url: str) -> _FakeTab:
+        async def navigate(self, url: str) -> None:
             del url
             raise RuntimeError("navigation refused")
 
@@ -2371,6 +2679,53 @@ def test_load_closes_the_tab_when_loading_fails() -> None:
         _load_page(browser)
     assert browser.last_tab is not None
     assert browser.last_tab.closed
+
+
+def test_load_reports_a_failed_navigation_rather_than_chromes_error_page() -> None:
+    """A DNS or network failure must fail the fetch, not return Chrome's page."""
+    tab = _FakeTab(content="<html>This site can't be reached</html>", href="")
+    tab.navigation_error = "net::ERR_NAME_NOT_RESOLVED"
+    with pytest.raises(FetchError) as error:
+        _load_page(_browser_with(tab), "https://gone.example/")
+    assert error.value.status == 0
+    assert error.value.url == "https://gone.example/"
+    assert error.value.body == b"net::ERR_NAME_NOT_RESOLVED"
+    assert tab.closed
+
+
+def test_load_reports_an_empty_error_response_by_its_status() -> None:
+    """Chrome flags an empty 4xx/5xx body as a navigation error; the server answered.
+
+    Measured live: ``httpbin.org/status/404`` failed as a connection error,
+    status 0, which the fallback chain treats as unreachable.
+    """
+    tab = _FakeTab(
+        content="",
+        href="https://example.com/gone",
+        responses=[_document_response("https://example.com/gone", 404)],
+    )
+    tab.navigation_error = "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
+    with pytest.raises(FetchError) as error:
+        _load_page(_browser_with(tab), "https://example.com/gone")
+    assert error.value.status == 404
+    assert error.value.url == "https://example.com/gone"
+
+
+def test_a_refused_document_outranks_its_navigation_error() -> None:
+    """The guard's refusal names the policy; Chrome only says access was denied.
+
+    Reported as a failed connection, it would send a private URL on to the
+    third-party reader proxy, which retries such failures from another IP.
+    """
+    tab = _FakeTab(
+        content="",
+        href="",
+        paused_events=[_request_paused("http://127.0.0.1:1/secret")],
+    )
+    tab.navigation_error = "net::ERR_ACCESS_DENIED"
+    with pytest.raises(ValueError, match="non-public"):
+        _load_page(_browser_with(tab), "https://public.example/start")
+    assert tab.failed_requests == ["req-1"]
 
 
 def test_wire_url_removes_fragment_and_supplies_root_path() -> None:
@@ -2402,13 +2757,13 @@ def _browser_with(tab: _FakeTab) -> _FakeBrowser:
     return _Browser()
 
 
-def test_load_returns_promptly_when_the_wall_clears_off_loop(
+def test_load_returns_promptly_when_the_wall_clears(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A challenge that clears must be observed then, not at the deadline.
 
-    zendriver dispatches sync handlers off-loop, and a cross-thread
-    ``Event.set()`` does not wake the selector.
+    zendriver's listener delivers the navigation while the loop blocks in its
+    selector; the settle wait must wake on it.
     """
     wall = "<html><title>Just a moment...</title></html>"
     cleared = threading.Event()
@@ -2437,15 +2792,17 @@ def test_load_returns_promptly_when_the_wall_clears_off_loop(
 
     tab = _ClearsOffLoopTab()
 
-    def clear_from_another_thread() -> None:
+    def clear_from_another_thread(loop: asyncio.AbstractEventLoop) -> None:
         assert waiting.wait(timeout=1.0), "the settle wait never blocked"
         cleared.set()
-        for handler in tab.handlers:
-            handler(_main_frame_navigated())
+        loop.call_soon_threadsafe(tab._dispatch, tab.handlers, _main_frame_navigated())
 
     async def go() -> float:
         started = time.monotonic()
-        thread = threading.Thread(target=clear_from_another_thread)
+        thread = threading.Thread(
+            target=clear_from_another_thread,
+            args=(asyncio.get_running_loop(),),
+        )
         thread.start()
         try:
             body = await _drive(_browser_with(tab), timeout_sec=2.0)
@@ -2476,8 +2833,7 @@ def test_load_waits_for_an_imminent_meta_refresh() -> None:
         async def get_content(self) -> str:
             self.reads += 1
             if self.reads == 1:
-                for handler in self.handlers:
-                    handler(_main_frame_navigated())
+                self._dispatch(self.handlers, _main_frame_navigated())
                 return stub
             return real
 
@@ -2508,8 +2864,7 @@ def test_load_bounds_a_stalled_document_parse() -> None:
         async def get_content(self) -> str:
             # Commit a navigation on every read, so the loop always advances to
             # the ready-state wait that has no ceiling of its own.
-            for handler in self.handlers:
-                handler(_main_frame_navigated())
+            self._dispatch(self.handlers, _main_frame_navigated())
             return wall
 
         @override
@@ -2544,11 +2899,10 @@ def test_load_settle_ignores_child_frame_and_foreign_events() -> None:
     class _NoisyTab(_ScriptedTab):
         @override
         async def get_content(self) -> str:
-            for handler in self.handlers:
-                handler(object())
-                child = _main_frame_navigated()
-                child.frame.parent_id = page.FrameId("parent")
-                handler(child)
+            child = _main_frame_navigated()
+            child.frame.parent_id = page.FrameId("parent")
+            self._dispatch(self.handlers, object())
+            self._dispatch(self.handlers, child)
             return wall
 
         @override
@@ -2586,7 +2940,7 @@ def test_load_waits_for_complete_after_a_navigation() -> None:
                     "<html>clear</html>",
                 ],
             )
-            self.ready_states: list[str] = []
+            self.ready_states: list[tuple[str, int]] = []
 
         @override
         async def wait_for_ready_state(
@@ -2594,14 +2948,14 @@ def test_load_waits_for_complete_after_a_navigation() -> None:
             until: str = "interactive",
             timeout: int = 10,
         ) -> bool:
-            del timeout
-            self.ready_states.append(until)
+            self.ready_states.append((until, timeout))
             return await super().wait_for_ready_state(until)
 
     tab = RecordingTab()
-    assert _load_page(_browser_with(tab), timeout_sec=2.0) == b"<html>clear</html>"
-    # The initial load, then the page the challenge navigated to.
-    assert tab.ready_states == ["complete", "complete"]
+    assert _load_page(_browser_with(tab), timeout_sec=30.0) == b"<html>clear</html>"
+    # The initial load, then the page the challenge navigated to, each with the
+    # rest of its budget: zendriver's own 10s default cut a slow page short.
+    assert tab.ready_states == [("complete", 30), ("complete", 15)]
 
 
 def test_load_settle_marks_success_body(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2714,16 +3068,22 @@ class _Connects:
     shared: list[tuple[Path, bool]]
     started: list[int]
     browsers: list[_FakeBrowser]
+    attached: list[tuple[object, object, object]]
+    running_headless: bool = True
 
 
 @pytest.fixture
 def connects(monkeypatch: pytest.MonkeyPatch) -> _Connects:
     """Stub the launch and attach steps; record each."""
-    record = _Connects(shared=[], started=[], browsers=[])
+    record = _Connects(shared=[], started=[], browsers=[], attached=[])
 
     def shared(profile_dir: Path, *, headless: bool) -> int:
         record.shared.append((profile_dir, headless))
         return 7777
+
+    async def read_mode(port: int) -> bool:
+        assert port == 7777
+        return record.running_headless
 
     async def start(**kwargs: object) -> _FakeBrowser:
         record.started.append(from_plain(kwargs["port"], int))
@@ -2731,14 +3091,44 @@ def connects(monkeypatch: pytest.MonkeyPatch) -> _Connects:
         # 3s to give up on a dead Chrome; a live one answers in 0.3s.
         assert kwargs["browser_connection_timeout"] == 0.5
         assert kwargs["browser_connection_max_tries"] == 6
+        record.attached.append(
+            (
+                kwargs["headless"],
+                kwargs["user_data_dir"],
+                kwargs["browser_executable_path"],
+            ),
+        )
         await asyncio.sleep(0)
         browser = _FakeBrowser()
         record.browsers.append(browser)
         return browser
 
     monkeypatch.setattr(zendriver, "_shared_chrome", shared)
+    monkeypatch.setattr(zendriver, "_read_mode", read_mode)
     monkeypatch.setattr("zendriver.start", start)
     return record
+
+
+@pytest.mark.parametrize("running_headless", [True, False])
+@pytest.mark.parametrize("requested", [True, False])
+def test_pool_attaches_in_the_mode_chrome_runs_in(
+    connects: _Connects,
+    *,
+    running_headless: bool,
+    requested: bool,
+) -> None:
+    """Zendriver hides ``HeadlessChrome`` only on a connection told it is headless.
+
+    The mode is Chrome's, not the caller's: an already-running Chrome keeps the
+    mode it was launched in, and a visible window may have replaced it.
+    """
+    connects.running_headless = running_headless
+    pool = BrowserPool()
+    try:
+        pool.run(pool.browser(_PROFILE, headless=requested))
+    finally:
+        pool.shutdown()
+    assert connects.attached == [(running_headless, _PROFILE, "/fake/chrome")]
 
 
 @pytest.mark.parametrize(
@@ -2781,8 +3171,9 @@ def test_mode_transition_uses_actual_mode_and_shared_launch_lock(
         events.append("read")
         return running
 
-    async def close(port: int) -> None:
+    async def close(port: int, *, profile_dir: Path) -> None:
         assert port == 4242
+        assert profile_dir == tmp_path
         events.append("close")
 
     def launch(
@@ -2876,41 +3267,38 @@ def test_mode_transition_requires_consent_before_closing(
         )
 
 
+class _VersionApi:
+    """Stands in for zendriver's ``HTTPApi`` on one DevTools address."""
+
+    user_agent: ClassVar[str] = ""
+    asked: ClassVar[list[tuple[tuple[str, int], str]]] = []
+
+    def __init__(self, address: tuple[str, int]) -> None:
+        self._address = address
+
+    async def get(self, endpoint: str) -> dict[str, str]:
+        _VersionApi.asked.append((self._address, endpoint))
+        return {"Browser": "Chrome/158.0.0.0", "User-Agent": self.user_agent}
+
+
 @pytest.mark.parametrize("headless", [False, True])
-def test_read_mode_uses_browser_version_and_disconnects(
+def test_read_mode_reads_the_user_agent_over_http(
     monkeypatch: pytest.MonkeyPatch,
     *,
     headless: bool,
 ) -> None:
-    browser = _FakeBrowser()
-    browser.connection.user_agent = "HeadlessChrome/156" if headless else "Chrome/156"
-
-    async def start(**kwargs: object) -> _FakeBrowser:
-        assert kwargs == {
-            "host": "127.0.0.1",
-            "port": 4242,
-            "browser_connection_timeout": 0.5,
-            "browser_connection_max_tries": 6,
-        }
-        return browser
-
-    monkeypatch.setattr("zendriver.start", start)
+    """The mode comes from DevTools' version endpoint, without a CDP session."""
+    monkeypatch.setattr(_VersionApi, "asked", [])
+    monkeypatch.setattr(
+        _VersionApi,
+        "user_agent",
+        "Mozilla/5.0 HeadlessChrome/158.0.0.0"
+        if headless
+        else "Mozilla/5.0 Chrome/158",
+    )
+    monkeypatch.setattr(zendriver, "HTTPApi", _VersionApi)
     assert asyncio.run(zendriver._read_mode(4242)) is headless
-    assert browser.connection.closed
-    assert not browser.stopped
-
-
-def test_read_mode_reports_a_missing_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def start(**kwargs: object) -> _ConnectionlessBrowser:
-        del kwargs
-        return _ConnectionlessBrowser()
-
-    monkeypatch.setattr("zendriver.start", start)
-    with pytest.raises(zendriver.BrowserUnavailableError) as error:
-        asyncio.run(zendriver._read_mode(4242))
-    assert str(error.value) == "The browser has no DevTools connection."
+    assert _VersionApi.asked == [(("127.0.0.1", 4242), "version")]
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -3494,88 +3882,29 @@ def test_pool_shutdown_leaves_launched_chromes_by_default(
     assert launched.calls == []
 
 
-def test_pool_run_loop_installs_exact_warning_filters(
+@pytest.mark.parametrize("testing", ["", "/cache/CfT"])
+def test_no_usable_chrome_is_reported_before_any_launch(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    testing: str,
 ) -> None:
-    loop = asyncio.new_event_loop()
-    pool = object.__new__(BrowserPool)
-    pool._loop = loop
-    calls: list[tuple[object, ...]] = []
-    event_loops: list[object] = []
+    """Zendriver's own search would pick the snap Chromium; never fall back to it."""
 
-    def filterwarnings(*args: object, **kwargs: object) -> None:
-        calls.append((*args, *kwargs.values()))
+    def popen(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"launched without a usable Chrome: {args} {kwargs}")
 
-    def set_event_loop(value: object) -> None:
-        event_loops.append(value)
-
-    def run_forever() -> None:
-        pass
-
-    monkeypatch.setattr(asyncio, "set_event_loop", set_event_loop)
-    monkeypatch.setattr(warnings, "filterwarnings", filterwarnings)
-    monkeypatch.setattr(loop, "run_forever", run_forever)
-    try:
-        pool._run_loop()
-    finally:
-        loop.close()
-    assert event_loops == [loop]
-    assert calls == [
-        ("ignore", DeprecationWarning, r"zendriver\..*"),
-        ("ignore", ResourceWarning),
-    ]
-
-
-def test_attach_survives_a_reply_to_a_cancelled_cdp_transaction(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A CDP reply arriving after its transaction was cancelled must be dropped.
-
-    ``Transaction.__call__`` sets the result unconditionally, so a reply landing
-    on a cancelled future raises ``InvalidStateError`` inside the listener and
-    kills it for the whole connection.
-
-    Driven through ``BrowserPool.browser`` rather than by calling the patcher
-    directly: arming it on the attach path is the contract.
-    """
-
-    def shared(profile_dir: Path, *, headless: bool) -> int:
-        del profile_dir, headless
-        return 1
-
-    async def start(**kwargs: object) -> _FakeBrowser:
-        del kwargs
-        return _FakeBrowser()
-
-    monkeypatch.setattr(zendriver, "_shared_chrome", shared)
-    monkeypatch.setattr("zendriver.start", start)
-    # Restored to the VENDOR's own ``__call__``, undoing any arming an earlier
-    # test in this process did, so the assertions below cannot pass vacuously.
-    monkeypatch.setattr(Transaction, "__call__", _VENDOR_TRANSACTION_CALL)
-    pool = BrowserPool()
-    try:
-        pool.run(pool.browser(_PROFILE, headless=True))
-    finally:
-        pool.shutdown()
-
-    async def replies() -> None:
-        # ``result`` alone: the vendor reads only ``error`` and ``result``.
-        cancelled = Transaction(page.navigate("about:blank"))
-        cancelled.cancel()
-        cancelled(result={"frameId": "F", "loaderId": "L"})
-        assert cancelled.cancelled()
-
-        # A reply to a LIVE transaction still has to reach the caller awaiting it.
-        live = Transaction(page.navigate("about:blank"))
-        live(result={"frameId": "F", "loaderId": "L"})
-        assert (live.result())[0] == (page.FrameId("F"))
-
-    asyncio.run(replies())
-
-    # Idempotent: arming twice must not wrap the guard in itself.
-    armed = cast(object, Transaction[object].__call__)
-    zendriver._tolerate_late_cdp_replies()
-    assert cast(object, Transaction[object].__call__) is armed
+    monkeypatch.setattr(zendriver, "chrome_binary", lambda: None)
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: testing)
+    monkeypatch.setattr(zendriver, "_devtools_port", _no_port)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    if testing:
+        assert zendriver._chrome_executable() == testing
+        return
+    with pytest.raises(
+        zendriver.BrowserUnavailableError,
+        match=r"^No Chrome found; install Google Chrome or a non-snap Chromium\.$",
+    ):
+        zendriver._shared_chrome(tmp_path / "profile", headless=True)
 
 
 # -- _shared_chrome, _launch_lock, _devtools_port ------------------------------
@@ -3681,6 +4010,7 @@ def test_shared_chrome_launches_detached_when_no_chrome_answers(
         assert "--remote-debugging-port=0" not in args
         captured["args"] = args
         captured.update(kwargs)
+        captured["stderr_path"] = cast(BinaryIO, kwargs["stderr"]).name
         assert not (profile / "DevToolsActivePort").exists()
         return process
 
@@ -3693,7 +4023,7 @@ def test_shared_chrome_launches_detached_when_no_chrome_answers(
     monkeypatch.setattr(zendriver, "_launched", [])
     monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
     monkeypatch.setattr(zendriver, "chrome_binary", lambda: "/native/chrome")
-    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(os, "getuid", lambda: uid)
 
     assert (
         zendriver._start_shared_chrome(
@@ -3706,9 +4036,12 @@ def test_shared_chrome_launches_detached_when_no_chrome_answers(
     assert captured["start_new_session"] is True
     assert captured["stdin"] == subprocess.DEVNULL
     assert captured["stdout"] == subprocess.DEVNULL
-    assert captured["stderr"] == subprocess.DEVNULL
+    assert captured["stderr_path"] == str(profile.parent / ".profile.chrome.log")
     assert zendriver._launched == [process]
     args = cast(list[str], captured["args"])
+    assert (
+        "--screen-info={1920x1080 devicePixelRatio=1 colorDepth=24}" in args
+    ) is headless
     assert args[0] == "/native/chrome"
     assert args[-1] == ("--restore-last-session" if restore_session else "about:blank")
     assert [arg for arg in args if arg.startswith("--remote-debugging-port=")] == [
@@ -3719,6 +4052,7 @@ def test_shared_chrome_launches_detached_when_no_chrome_answers(
     # Chrome's sandbox refuses to run as root.
     assert ("--no-sandbox" in args) is (uid == 0)
     assert "--remote-debugging-host=127.0.0.1" in args
+    assert "--disable-site-isolation-trials" in args
     assert "--use-mock-keychain" not in args
     assert not any(
         a.startswith(("--proxy-server=", "--host-resolver-rules=")) for a in args
@@ -3825,20 +4159,40 @@ def test_shared_chrome_waits_for_slow_startup(
     assert not process.waited
 
 
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [
+        (
+            b"noise\n" * 100 + b"ERROR: Failed to create a ProcessSingleton\n",
+            ": noise\nERROR: Failed to create a ProcessSingleton",
+        ),
+        # Chrome writes whatever bytes its libraries hand it.
+        (b"\xff bad byte\n", ": \ufffd bad byte"),
+        (b"", "."),
+    ],
+)
 def test_shared_chrome_reports_a_chrome_that_exits(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    said: bytes,
+    shown: str,
 ) -> None:
+    """The exit code alone does not say why; Chrome's own error output does."""
+
+    def popen(args: list[str], **kwargs: object) -> _ChromeProcess:
+        del args
+        stderr = cast(BinaryIO, kwargs["stderr"])
+        stderr.write(said)
+        stderr.flush()
+        return _ChromeProcess(returncode=21)
+
     monkeypatch.setattr(zendriver, "_devtools_port", _no_port)
-    monkeypatch.setattr(
-        subprocess,
-        "Popen",
-        partial(_popen, _ChromeProcess(returncode=21)),
-    )
+    monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(zendriver, "_launched", [])
     monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
-    with pytest.raises(zendriver.BrowserUnavailableError, match="exited with code 21"):
+    with pytest.raises(zendriver.BrowserUnavailableError) as error:
         zendriver._shared_chrome(tmp_path / "profile", headless=True)
+    assert str(error.value) == f"Could not launch Chrome: it exited with code 21{shown}"
 
 
 def test_shared_chrome_kills_a_chrome_that_never_reports_a_port(
@@ -4505,7 +4859,7 @@ def test_open_window_main_thread_interrupt_stops_chrome(
     mode.assert_awaited_once_with(tmp_path, headless=False, restart=True)
     attach.assert_awaited_once_with(tmp_path, headless=False)
     watch.assert_awaited_once_with("about:blank", browser, gate=gate)
-    close.assert_awaited_once_with(7777)
+    close.assert_awaited_once_with(7777, profile_dir=tmp_path)
     assert runner.waits == [0, 0, 0, 30]
     assert runner.shutdowns == 1
     if error is None:
@@ -4640,12 +4994,18 @@ async def test_watch_returns_when_connection_has_already_ended(
         ended.cancel()
 
 
+async def _headed(port: int) -> bool:
+    del port
+    return False
+
+
 def test_close_chrome_starts_and_stops_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     created: list[_FakeBrowser] = []
 
-    async def start(*, host: str, port: int) -> _FakeBrowser:
-        assert host == "127.0.0.1"
-        assert port == 9222
+    async def start(**kwargs: object) -> _FakeBrowser:
+        assert kwargs["host"] == "127.0.0.1"
+        assert kwargs["port"] == 9222
+        assert kwargs["user_data_dir"] == _PROFILE
         browser = _FakeBrowser()
         created.append(browser)
         return browser
@@ -4656,16 +5016,19 @@ def test_close_chrome_starts_and_stops_browser(monkeypatch: pytest.MonkeyPatch) 
         return False
 
     monkeypatch.setattr("zendriver.start", start)
+    monkeypatch.setattr(zendriver, "_read_mode", _headed)
     monkeypatch.setattr(zendriver, "_port_answers", answers)
-    asyncio.run(zendriver._close_chrome(9222))
+    asyncio.run(zendriver._close_chrome(9222, profile_dir=_PROFILE))
     assert len(created) == 1
     assert created[0].stop_calls == 1
 
 
 def test_close_chrome_reports_a_stuck_port(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def start(*, host: str, port: int) -> _FakeBrowser:
-        del host, port
+    async def start(**kwargs: object) -> _FakeBrowser:
+        del kwargs
         return _FakeBrowser()
+
+    monkeypatch.setattr(zendriver, "_read_mode", _headed)
 
     clock = iter([0.0, 0.0, 10.0])
     sleeps: list[float] = []
@@ -4692,7 +5055,7 @@ def test_close_chrome_reports_a_stuck_port(monkeypatch: pytest.MonkeyPatch) -> N
         zendriver.BrowserUnavailableError,
         match=r"^Chrome on DevTools port 9222 did not close\.$",
     ):
-        asyncio.run(zendriver._close_chrome(9222))
+        asyncio.run(zendriver._close_chrome(9222, profile_dir=_PROFILE))
     assert sleeps == [0.05]
 
 

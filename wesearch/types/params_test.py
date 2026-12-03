@@ -136,6 +136,30 @@ def test_policy_field_default_and_missing_name() -> None:
     assert exc.value.args == ("PolicyParams has no field 'missing'.",)
 
 
+@pytest.mark.parametrize(
+    "transport",
+    ["auto", "curl", "curl-then-zendriver", "zendriver", "stdlib"],
+)
+def test_unpinned_leaves_the_transport_to_wesearch_and_keeps_the_rest(
+    transport: Literal["auto", "curl", "curl-then-zendriver", "zendriver", "stdlib"],
+) -> None:
+    """A request wesearch makes for itself picks its own route, never the caller's.
+
+    The caller's trust setting still holds: dropping ``allow_private_hosts``
+    there would fetch a URL the caller never let through.
+    """
+    policy = PolicyParams(
+        transport=transport,
+        extractor="raw",
+        allow_private_hosts=True,
+    )
+    assert policy.unpinned() == PolicyParams(
+        transport="auto",
+        extractor="raw",
+        allow_private_hosts=True,
+    )
+
+
 def test_no_cookies_returns_an_empty_read_only_mapping() -> None:
     jar = no_cookies("example.com")
     assert dict(jar) == {}

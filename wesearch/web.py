@@ -83,14 +83,14 @@ def fetch_web(
 ) -> FetchResult:
     """Fetch a URL and render its response to clean text.
 
-    A GET goes to the matching site provider (Reddit, Google News, X); when
-    there is none, or it fails, the page is fetched like any other: curl, then
-    the browser for a bot wall, a page a script or refresh fills, or a
-    firewall's bare refusal, then the reader proxy for a failure another IP
-    can clear. A POST is fetched directly. The body is rendered by kind: an
-    RSS/Atom feed to
-    markdown, reader-proxy markdown and JSON as-is, Reddit JSON via its
-    formatters, and HTML via ``policy.extractor``.
+    Under ``transport="auto"`` a GET goes to the matching site provider
+    (Reddit, Google News, X); when there is none, or it fails, the page is
+    fetched like any other: curl, then the browser for a bot wall, a page a
+    script or refresh fills, or a firewall's bare refusal, then the reader
+    proxy for a failure another IP can clear. A named transport, and every
+    POST, fetches the URL directly with it. The body is rendered by kind: an
+    RSS/Atom feed to markdown, reader-proxy markdown and JSON as-is, Reddit
+    JSON via its formatters, and HTML via ``policy.extractor``.
 
     Args:
       url: Target URL to fetch.
@@ -146,39 +146,47 @@ def _fetch_body(
 ) -> tuple[bytes, str]:
     """Fetch a URL and classify the response for downstream extraction."""
     policy = PolicyParams() if policy is None else policy
-    if method == "GET":
-        # A site provider is a better route to the page, never the only one: when
-        # it fails, the page is fetched like any other.
-        try:
-            routed = _fetch_via_provider(url, policy=policy, session=session)
-        except FetchError:
-            logger.info(
-                "Provider route failed for %s; fetching it.",
-                url,
-                exc_info=True,
-            )
-            routed = None
-        if routed is not None:
-            return routed
-        body, via_proxy = fetch_with_reader_fallback(
-            url,
-            policy=policy,
-            session=session,
-        )
-        if via_proxy:
-            # The proxy validates its own 200; only an origin body can be a challenge.
-            return body, "markdown"
-        _raise_success_challenge(url, body)
-        return body, "html"
+    if method == "GET" and policy.transport == "auto":
+        return _fetch_routed(url, policy=policy, session=session)
+    # A named transport fetches the named URL: a site provider or the reader proxy
+    # would fetch another URL another way, and a POST has no other route.
     body = fetch(
         url,
         request=RequestParams(
             content=ContentParams(method=method, json=json_body, data=form_body),
-            retry=RetryParams(timeout_sec=15),
+            retry=RetryParams() if method == "GET" else RetryParams(timeout_sec=15),
             policy=policy,
         ),
         session=session,
     )
+    _raise_success_challenge(url, body)
+    return body, "html"
+
+
+def _fetch_routed(
+    url: str,
+    *,
+    policy: PolicyParams,
+    session: FetchSession | None,
+) -> tuple[bytes, str]:
+    """GET ``url`` by the best route: its site's provider, else the page itself."""
+    # A site provider is a better route to the page, never the only one: when it
+    # fails, the page is fetched like any other.
+    try:
+        routed = _fetch_via_provider(url, policy=policy, session=session)
+    except FetchError:
+        logger.info(
+            "Provider route failed for %s; fetching it.",  # pragma: no mutate[diagnostic-text, case-insensitive] -- Only an operator reads this log line.
+            url,
+            exc_info=True,
+        )
+        routed = None
+    if routed is not None:
+        return routed
+    body, via_proxy = fetch_with_reader_fallback(url, policy=policy, session=session)
+    if via_proxy:
+        # The proxy validates its own 200; only an origin body can be a challenge.
+        return body, "markdown"
     _raise_success_challenge(url, body)
     return body, "html"
 

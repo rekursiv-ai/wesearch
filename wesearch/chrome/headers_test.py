@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Literal
 from unittest.mock import Mock, patch
 
 import base64
@@ -19,11 +18,9 @@ from wesearch.chrome.headers import (
     chrome_headers_for_host,
     chrome_identity_headers,
     chrome_navigation_headers,
-    chrome_platform,
     chrome_user_agent,
+    host_platform,
     is_google_property,
-    is_identity_header,
-    user_agent_platform,
 )
 
 
@@ -45,17 +42,6 @@ class TestChromeClientHints:
                 '"Chromium";v="146.0.0.0", "Not-A.Brand";v="24.0.0.0", '
                 '"Google Chrome";v="146.0.0.0"'
             ),
-        }
-
-    def test_android_hints_are_mobile_shaped(self) -> None:
-        # A phone reports empty arch/bitness and a device model, not x86/64.
-        assert chrome_client_hints(major=131, platform="Android") == {
-            "sec-ch-ua-arch": '""',
-            "sec-ch-ua-platform-version": '""',
-            "sec-ch-ua-model": '"K"',
-            "sec-ch-ua-bitness": '""',
-            "sec-ch-ua-wow64": "?0",
-            "sec-ch-ua-full-version-list": chrome_brands(131, full_version="131.0.0.0"),
         }
 
     def test_full_version_flows_into_full_version_list(self) -> None:
@@ -122,12 +108,6 @@ class TestGoogleChromeHeaders:
                 "Macintosh; Intel Mac OS X 10_15_7",
                 "Safari/537.36",
             ),
-            (
-                "Android",
-                "AIzaSyA8Hr8czk2cWyLu-a_RSPVYUEHozUnu6bA",
-                "Linux; Android 10; K",
-                "Mobile Safari/537.36",
-            ),
         ],
     )
     def test_validation_is_base64_sha1_of_key_plus_ua(
@@ -145,16 +125,9 @@ class TestGoogleChromeHeaders:
         want = base64.b64encode(hashlib.sha1((key + ua).encode()).digest()).decode()  # noqa: S324 -- The fixture uses the protocol's legacy digest representation.
         assert h["x-browser-validation"] == want
 
-    def test_android_validation_uses_mobile_ua(self) -> None:
-        # Android's UA ends "Mobile Safari"; its validation token must reflect
-        # that (differs from the desktop token even at the same major).
-        droid = chrome_headers_for_google(major=131, platform="Android")
-        desk = chrome_headers_for_google(major=131, platform="Linux")
-        assert droid["x-browser-validation"] != desk["x-browser-validation"]
-
     def test_a_host_gets_the_google_set_only_on_google(self) -> None:
         assert chrome_headers_for_host("example.com", major=150, platform="Linux") == {}
-        assert chrome_headers_for_host("", major=150, platform="Linux") == {}
+        assert chrome_headers_for_host(None, major=150, platform="Linux") == {}
         assert chrome_headers_for_host(
             "scholar.google.com",
             major=150,
@@ -169,16 +142,15 @@ class TestImpersonateVersionPlatform:
             ("Windows", "Safari/537.36"),
             ("Linux", "Safari/537.36"),
             ("macOS", "Safari/537.36"),
-            ("Android", "Mobile Safari/537.36"),
         ],
     )
     def test_user_agent_is_exact_for_each_platform(
         self,
-        platform: Literal["Windows", "Linux", "macOS", "Android"],
+        platform: ChromePlatform,
         tail: str,
     ) -> None:
         assert chrome_user_agent(146, platform) == (
-            f"Mozilla/5.0 ({ {'Windows': 'Windows NT 10.0; Win64; x64', 'Linux': 'X11; Linux x86_64', 'macOS': 'Macintosh; Intel Mac OS X 10_15_7', 'Android': 'Linux; Android 10; K'}[platform] }) AppleWebKit/537.36 "
+            f"Mozilla/5.0 ({ {'Windows': 'Windows NT 10.0; Win64; x64', 'Linux': 'X11; Linux x86_64', 'macOS': 'Macintosh; Intel Mac OS X 10_15_7'}[platform] }) AppleWebKit/537.36 "
             f"(KHTML, like Gecko) Chrome/146.0.0.0 {tail}"
         )
 
@@ -190,16 +162,12 @@ class TestImpersonateVersionPlatform:
         ("host", "platform"),
         [("linux", "Linux"), ("darwin", "macOS"), ("win32", "Windows")],
     )
-    def test_a_desktop_target_presents_the_host_os(
+    def test_chrome_presents_the_host_os(
         self,
         host: str,
         platform: ChromePlatform,
     ) -> None:
-        assert chrome_platform("chrome", host=host) == platform
-
-    @pytest.mark.parametrize("target", ["chrome_android", "chrome131_android"])
-    def test_an_android_target_presents_android(self, target: str) -> None:
-        assert chrome_platform(target, host="darwin") == "Android"
+        assert host_platform(host) == platform
 
     # Measured: curl_cffi's chrome131_android/chrome146/chrome150 and a live
     # Chrome 154 on the echo oracle.
@@ -222,52 +190,6 @@ class TestImpersonateVersionPlatform:
             '"Not;A=Brand";v="8.0.0.0", "Chromium";v="150.0.1.2", '
             '"Google Chrome";v="150.0.1.2"'
         )
-
-    @pytest.mark.parametrize(
-        ("user_agent", "platform"),
-        [
-            (chrome_user_agent(150, "Linux"), "Linux"),
-            (chrome_user_agent(150, "macOS"), "macOS"),
-            (chrome_user_agent(150, "Windows"), "Windows"),
-            (f"{chrome_user_agent(150, 'Windows')} (Android compatibility)", "Windows"),
-            ("Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/150.0.0.0", "Android"),
-            (
-                (
-                    "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36"
-                ),
-                "Linux",
-            ),
-            ("Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) Chrome/150.0.0.0", None),
-        ],
-    )
-    def test_user_agent_platform_reads_the_os_token(
-        self,
-        user_agent: str,
-        platform: ChromePlatform | None,
-    ) -> None:
-        assert user_agent_platform(user_agent) == platform
-
-    @pytest.mark.parametrize(
-        ("name", "owned"),
-        [
-            ("User-Agent", True),
-            ("sec-ch-ua", True),
-            ("Sec-CH-UA-Platform", True),
-            ("sec-ch-ua-full-version-list", True),
-            ("x-browser-validation", True),
-            ("X-Client-Data", True),
-            ("Accept-Language", False),
-            ("Authorization", False),
-            ("Sec-Fetch-Dest", False),
-        ],
-    )
-    def test_identity_headers_are_the_ones_naming_the_browser(
-        self,
-        name: str,
-        owned: bool,
-    ) -> None:
-        assert is_identity_header(name) is owned
 
     def test_identity_headers_agree_with_each_other(self) -> None:
         assert chrome_identity_headers(major=150, platform="Linux") == {
@@ -317,11 +239,11 @@ class TestImpersonateVersionPlatform:
     def test_navigation_headers_are_exact_for_head(self) -> None:
         headers = chrome_navigation_headers(
             major=131,
-            platform="Android",
+            platform="Windows",
             method="HEAD",
             http2=False,
         )
-        assert headers["User-Agent"] == chrome_user_agent(131, "Android")
+        assert headers["User-Agent"] == chrome_user_agent(131, "Windows")
         assert headers["Upgrade-Insecure-Requests"] == "1"
         assert headers["Sec-Fetch-Mode"] == "navigate"
         assert "Content-Type" not in headers
@@ -337,7 +259,7 @@ class TestImpersonateVersionPlatform:
     def test_navigation_headers_are_exact_for_post(self) -> None:
         headers = chrome_navigation_headers(
             major=131,
-            platform="Android",
+            platform="Windows",
             method="POST",
             content_type="application/json",
             origin="https://example.test",
@@ -359,9 +281,9 @@ class TestImpersonateVersionPlatform:
         ]
         assert headers == {
             "sec-ch-ua": chrome_brands(131),
-            "sec-ch-ua-mobile": "?1",
-            "sec-ch-ua-platform": '"Android"',
-            "User-Agent": chrome_user_agent(131, "Android"),
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
+            "User-Agent": chrome_user_agent(131, "Windows"),
             "Accept": "*/*",
             "Content-Type": "application/json",
             "Origin": "https://example.test",

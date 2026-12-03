@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import cast
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 from defusedxml import ElementTree
 
@@ -11,7 +11,7 @@ import pytest
 
 from wesearch.fetch import FetchSession, PolicyParams, RequestParams
 from wesearch.types.errors import CloudflareChallengeError, FetchError
-from wesearch.types.params import NO_BODY
+from wesearch.types.params import NO_BODY, Transport
 from wesearch.web import (
     _append_atom_entry,
     _append_rss_item,
@@ -211,25 +211,60 @@ def test_an_x_page_curl_gets_as_a_shell_is_rendered_by_the_shared_ladder() -> No
     assert browser.call_args.args == ("https://x.com/user/status/1",)
 
 
-def test_the_fallback_keeps_the_callers_transport() -> None:
-    # No per-site transport: a shell X serves curl is rendered by the shared
-    # retry ladder in ``fetch``, like any other site's.
+@pytest.mark.parametrize(
+    "transport",
+    ["curl", "stdlib", "zendriver", "curl-then-zendriver"],
+)
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.reddit.com/r/x/comments/abc/t/",
+        "https://news.google.com/",
+        "https://x.com/user/status/1",
+        "https://example.com/page",
+    ],
+)
+def test_a_pinned_transport_fetches_the_url_itself(
+    transport: Transport,
+    url: str,
+) -> None:
+    """A caller that names a transport gets that transport, on the URL it named.
+
+    Not a site provider nor the reader proxy: each fetches another URL another
+    way, and Reddit's token POST cannot go through the browser at all.
+    """
+    policy = PolicyParams(transport=transport)
+    session = FetchSession()
+    refuse = AssertionError("a pinned transport took another route")
     with (
         patch(
-            "wesearch.web.fetch_reader_proxy",
-            side_effect=FetchError("u", 0, {}, b""),
-        ),
-        patch(
-            "wesearch.web.fetch_with_reader_fallback",
-            return_value=(b"<p>post</p>", False),
-        ) as generic,
+            "wesearch.web.fetch",
+            return_value=b"<html><body><p>page</p></body></html>",
+        ) as direct,
+        patch("wesearch.web.reddit.fetch_reddit", side_effect=refuse),
+        patch("wesearch.web.google_news.fetch_google_news", side_effect=refuse),
+        patch("wesearch.web.fetch_reader_proxy", side_effect=refuse),
+        patch("wesearch.web.fetch_with_reader_fallback", side_effect=refuse),
     ):
-        fetch_web("https://x.com/u/status/1", policy=PolicyParams(transport="curl"))
-    assert generic.call_args == call(
-        "https://x.com/u/status/1",
-        policy=PolicyParams(transport="curl"),
-        session=None,
+        result = fetch_web(url, policy=policy, session=session)
+    assert result.text.strip() == "page"
+    assert result.kind == "html"
+    direct.assert_called_once_with(
+        url,
+        request=RequestParams(policy=policy),
+        session=session,
     )
+
+
+def test_a_pinned_transport_still_flags_a_wall_served_as_success() -> None:
+    with (
+        patch(
+            "wesearch.web.fetch",
+            return_value=b"<html><title>Just a moment...</title></html>",
+        ),
+        pytest.raises(CloudflareChallengeError),
+    ):
+        fetch_web("https://example.com/", policy=PolicyParams(transport="curl"))
 
 
 def test_a_non_fetch_failure_in_a_provider_is_not_swallowed() -> None:
@@ -400,12 +435,12 @@ def test_fetch_web_refuses_private_hosts_by_default() -> None:
 
 
 def test_fetch_web_forwards_policy_to_reader_fallback() -> None:
-    """The whole policy -- transport AND trust -- reaches the fallback ladder.
+    """The whole policy, trust included, reaches the fallback ladder.
 
     Each rung fetches a URL of its own (the proxy's), so a rung that dropped the
     policy would silently fetch it unvalidated.
     """
-    policy = PolicyParams(transport="curl", allow_private_hosts=True)
+    policy = PolicyParams(allow_private_hosts=True)
     session = FetchSession()
     with patch("wesearch.web.fetch_with_reader_fallback") as fallback:
         fallback.return_value = (b"<html></html>", False)
@@ -705,7 +740,7 @@ def test_format_rss_exactly_handles_missing_channel_and_namespaces() -> None:
 
 
 def test_fetch_body_forwards_provider_urls_and_policies() -> None:
-    policy = PolicyParams(transport="curl", allow_private_hosts=True)
+    policy = PolicyParams(allow_private_hosts=True)
     session = FetchSession()
     with (
         patch("wesearch.web.google_news.matches", return_value=True),

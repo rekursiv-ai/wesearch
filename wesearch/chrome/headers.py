@@ -26,6 +26,7 @@ import sys
 
 
 __all__ = [
+    "STABLE_CHROME_MAJOR",
     "ChromePlatform",
     "chrome_brands",
     "chrome_client_hints",
@@ -33,40 +34,36 @@ __all__ = [
     "chrome_headers_for_host",
     "chrome_identity_headers",
     "chrome_navigation_headers",
-    "chrome_platform",
     "chrome_user_agent",
+    "host_platform",
     "is_google_property",
-    "is_identity_header",
-    "user_agent_platform",
 ]
 
-type ChromePlatform = Literal["Windows", "Linux", "macOS", "Android"]
+type ChromePlatform = Literal["Windows", "Linux", "macOS"]
+
+# The Chrome a transport with no browser of its own presents. Stable as of
+# 2026-12-02 (chromiumdash.appspot.com); bump by hand when convenient -- a version
+# a few weeks old is ordinary traffic, one not yet released is not.
+STABLE_CHROME_MAJOR: Final = 158
 
 
-# Chrome's reduced User-Agent reports the Android device model as "K".
 _UA_OS: Final[dict[ChromePlatform, str]] = {
     "Windows": "Windows NT 10.0; Win64; x64",
     "Linux": "X11; Linux x86_64",
     "macOS": "Macintosh; Intel Mac OS X 10_15_7",
-    "Android": "Linux; Android 10; K",
 }
 
 
-def chrome_platform(impersonate: str, *, host: str = sys.platform) -> ChromePlatform:
-    """Return the OS a Chrome impersonating ``impersonate`` presents.
-
-    A desktop target presents ``host``'s OS.
+def host_platform(host: str = sys.platform) -> ChromePlatform:
+    """Return the OS a desktop Chrome on ``host`` presents.
 
     Args:
-      impersonate: curl_cffi target or alias (``chrome``, ``chrome131_android``).
-      host: ``sys.platform`` of the machine a desktop target presents as.
+      host: The machine's ``sys.platform``.
 
     Returns:
-      platform: ``"Android"`` for an Android target, else the host's OS.
+      platform: ``"macOS"``, ``"Windows"``, or ``"Linux"`` for any other host.
 
     """
-    if impersonate.endswith("android"):
-        return "Android"
     platforms: dict[str, ChromePlatform] = {"darwin": "macOS", "win32": "Windows"}
     return platforms.get(host, "Linux")
 
@@ -114,57 +111,10 @@ def chrome_identity_headers(*, major: int, platform: ChromePlatform) -> dict[str
     """
     return {
         "sec-ch-ua": chrome_brands(major),
-        "sec-ch-ua-mobile": "?1" if platform == "Android" else "?0",
+        "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": f'"{platform}"',
         "User-Agent": chrome_user_agent(major, platform),
     }
-
-
-def user_agent_platform(user_agent: str) -> ChromePlatform | None:
-    """Return the OS a Chrome User-Agent names, or ``None`` for any other OS.
-
-    Args:
-      user_agent: A Chrome User-Agent string.
-
-    Returns:
-      platform: The platform its OS token names, or ``None``.
-
-    """
-    os_token = user_agent.partition("(")[2].partition(")")[0]
-    if "Android" in os_token:
-        return "Android"
-    # Distro builds insert a vendor token ("X11; Ubuntu; Linux x86_64").
-    parts = os_token.split("; ")
-    if parts[0] == "X11" and any(part.startswith("Linux") for part in parts[1:]):
-        return "Linux"
-    prefixes: dict[str, ChromePlatform] = {
-        "Windows NT": "Windows",
-        "Macintosh": "macOS",
-    }
-    return next(
-        (
-            platform
-            for prefix, platform in prefixes.items()
-            if os_token.startswith(prefix)
-        ),
-        None,
-    )
-
-
-def is_identity_header(name: str) -> bool:
-    """Whether ``name`` describes the browser rather than the request.
-
-    Args:
-      name: Header name, any case.
-
-    Returns:
-      owned: True for the User-Agent, client hints, and Google integrity set.
-
-    """
-    lowered = name.lower()
-    return lowered in ("user-agent", "x-client-data") or lowered.startswith(
-        ("sec-ch-ua", "x-browser-"),
-    )
 
 
 def chrome_user_agent(major: int, platform: str) -> str:
@@ -172,7 +122,7 @@ def chrome_user_agent(major: int, platform: str) -> str:
 
     Args:
       major: Chrome major version number.
-      platform: OS platform (Windows/Linux/macOS/Android).
+      platform: OS platform (Windows/Linux/macOS).
 
     Returns:
       user_agent: The reduced User-Agent, e.g. ``... Chrome/146.0.0.0 ...``.
@@ -183,11 +133,9 @@ def chrome_user_agent(major: int, platform: str) -> str:
     """
     if platform not in _UA_OS:
         raise ValueError(f"Unsupported platform {platform!r}.")
-    os_name = _UA_OS[platform]
-    tail = "Mobile Safari/537.36" if platform == "Android" else "Safari/537.36"
     return (
-        f"Mozilla/5.0 ({os_name}) AppleWebKit/537.36 "
-        f"(KHTML, like Gecko) Chrome/{major}.0.0.0 {tail}"
+        f"Mozilla/5.0 ({_UA_OS[platform]}) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
     )
 
 
@@ -258,13 +206,11 @@ def chrome_client_hints(
 ) -> dict[str, str]:
     """Return the extended UA client-hint headers an origin opts into.
 
-    The basic hints come from :func:`chrome_identity_headers`. Android reports
-    empty ``-arch``/``-bitness``.
+    The basic hints come from :func:`chrome_identity_headers`.
 
     Args:
       major: Chrome major version; must match the impersonated UA.
-      platform: The impersonated OS; selects ``sec-ch-ua-platform`` and the
-        mobile/arch shape.
+      platform: The impersonated OS; must be one Chrome reports.
       full_version: Full Chrome version (e.g. ``"146.0.7379.0"``) for
         ``sec-ch-ua-full-version-list``; defaults to ``"<major>.0.0.0"``.
 
@@ -277,14 +223,13 @@ def chrome_client_hints(
     """
     if platform not in _UA_OS:
         raise ValueError(f"Unsupported platform {platform!r}.")
-    mobile = platform == "Android"
     full_list = chrome_brands(major, full_version=full_version or f"{major}.0.0.0")
     # Key order is Chrome's wire order; do not sort.
     return {
-        "sec-ch-ua-arch": '""' if mobile else '"x86"',
+        "sec-ch-ua-arch": '"x86"',
         "sec-ch-ua-platform-version": '""',
-        "sec-ch-ua-model": '"K"' if mobile else '""',
-        "sec-ch-ua-bitness": '""' if mobile else '"64"',
+        "sec-ch-ua-model": '""',
+        "sec-ch-ua-bitness": '"64"',
         "sec-ch-ua-wow64": "?0",
         "sec-ch-ua-full-version-list": full_list,
     }
@@ -347,7 +292,7 @@ def chrome_headers_for_google(
 
 
 def chrome_headers_for_host(
-    host: str,
+    host: str | None,
     *,
     major: int,
     platform: ChromePlatform,
@@ -355,7 +300,7 @@ def chrome_headers_for_host(
     """Return the Google-only headers Chrome sends to ``host``; empty off Google.
 
     Args:
-      host: Bare hostname of the request.
+      host: Bare hostname of the request, as ``urlparse`` gives it.
       major: Chrome major version; must match the impersonated UA.
       platform: The impersonated OS.
 
@@ -363,7 +308,7 @@ def chrome_headers_for_host(
       headers: :func:`chrome_headers_for_google` on a Google property, else ``{}``.
 
     """
-    if is_google_property(host):
+    if host is not None and is_google_property(host):
         return chrome_headers_for_google(major=major, platform=platform)
     return {}
 
@@ -375,7 +320,6 @@ def _validation(user_agent: str, platform: ChromePlatform) -> str:
         "Windows": "AIzaSyA2KlwBX3mkFo30om9LUFYQhpqLoa_BNhE",
         "Linux": "AIzaSyBqJZh-7pA44blAaAkH6490hUFOwX0KCYM",
         "macOS": "AIzaSyDr2UxVnv_U85AbhhY8XSHSIavUW0DC-sY",
-        "Android": "AIzaSyA8Hr8czk2cWyLu-a_RSPVYUEHozUnu6bA",
     }[platform]
     data = (api_key + user_agent).encode()
     return base64.b64encode(hashlib.sha1(data).digest()).decode()  # noqa: S324 -- Chrome compatibility requires this exact SHA-1 validation formula.

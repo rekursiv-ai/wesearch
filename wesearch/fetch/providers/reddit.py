@@ -59,6 +59,8 @@ def fetch_reddit(
 
     """
     session = default_session() if session is None else session
+    # The feed and the API are other URLs than the caller's page.
+    policy = policy.unpinned()
     return fetch(
         rss_url(url),
         request=RequestParams(policy=policy),

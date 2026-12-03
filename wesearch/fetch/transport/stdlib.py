@@ -12,11 +12,11 @@ import ssl
 import time
 
 from wesearch.chrome.headers import (
+    STABLE_CHROME_MAJOR,
     chrome_headers_for_host,
     chrome_navigation_headers,
-    chrome_platform,
+    host_platform,
 )
-from wesearch.chrome.useragents import newest_chrome_major
 from wesearch.fetch.challenge import classify_http_error
 from wesearch.fetch.common import (
     PendingRequest,
@@ -88,15 +88,15 @@ def fetch_stdlib(
 
     """
     del session
-    platform = chrome_platform("chrome")
-    major = newest_chrome_major(platform)
+    platform = host_platform()
+    major = STABLE_CHROME_MAJOR
     content_type = next(
         (
             v
             for k, v in headers.items()
             if k.lower() == "content-type" and v is not None
         ),
-        "",
+        "",  # pragma: no mutate[truthiness] -- Only read as a truth value.
     )
     pending = PendingRequest(
         url=url,
@@ -110,7 +110,7 @@ def fetch_stdlib(
                 origin=origin(url),
             )
             | chrome_headers_for_host(
-                urlparse(url).hostname or "",
+                urlparse(url).hostname,
                 major=major,
                 platform=platform,
             ),
@@ -124,7 +124,8 @@ def fetch_stdlib(
         requested = pending.url
         parsed = urlparse(requested)
         pin = pinned_host(requested, allow_private_hosts=allow_private_hosts)
-        hostname = parsed.hostname or ""
+        hostname = parsed.hostname
+        assert isinstance(hostname, str)  # ``pinned_host`` refuses a hostless URL.
         # First, as Chrome sends it: servers that check order 403 a trailing Host.
         sent = (
             {"Host": host_header(pin.host, parsed.port, parsed.scheme)} if pin else {}
@@ -185,7 +186,7 @@ def fetch_stdlib(
                 received,
                 decompress_error_body(content, received),
             )
-        return decompress(content, received.get("content-encoding", "identity"))
+        return decompress(content, received.get("content-encoding", ""))
 
 
 def _connect(
@@ -200,41 +201,38 @@ def _connect(
     host = bracket_ipv6(ip or hostname)
     if scheme != "https":
         return client.HTTPConnection(host, port=port, timeout=connect_timeout_sec)
-    if ip:
-        return _PinnedHTTPSConnection(
-            host,
-            port=port,
-            hostname=hostname,
-            timeout=connect_timeout_sec,
-        )
-    return client.HTTPSConnection(
+    return _VerifiedHTTPSConnection(
         host,
         port=port,
+        hostname=hostname,
         timeout=connect_timeout_sec,
-        context=ssl.create_default_context(),
     )
 
 
-class _PinnedHTTPSConnection(client.HTTPSConnection):
-    """An HTTPS connection to a fixed IP that verifies the certificate by name."""
+class _VerifiedHTTPSConnection(client.HTTPSConnection):
+    """An HTTPS connection to ``host`` that verifies the certificate by ``hostname``.
+
+    ``host`` may be a pinned IP. The context is built here, never taken from
+    Python's default, which ``PYTHONHTTPSVERIFY=0`` makes unverified.
+    """
 
     def __init__(
         self,
-        ip: str,
+        host: str,
         *,
         port: int | None,
         hostname: str,
         timeout: float,
     ) -> None:
         context = ssl.create_default_context()
-        super().__init__(ip, port=port, timeout=timeout, context=context)
+        super().__init__(host, port=port, timeout=timeout, context=context)
         self._hostname = hostname
-        self._context = context
+        self.context = context
 
     @override
     def connect(self) -> None:
         client.HTTPConnection.connect(self)
-        self.sock = self._context.wrap_socket(
+        self.sock = self.context.wrap_socket(
             cast(socket.socket, self.sock),
             server_hostname=self._hostname,
         )

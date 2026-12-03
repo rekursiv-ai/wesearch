@@ -39,8 +39,14 @@ def fetch_google_news(
       payload: ``"rss"`` when the fetch used an RSS endpoint, else ``"html"``.
 
     """
-    target = _rewrite(url) or url
-    body = fetch(target, request=RequestParams(policy=policy), session=session)
+    feed = _rewrite(url)
+    target = feed or url
+    body = fetch(
+        target,
+        # The feed is another URL than the caller's page.
+        request=RequestParams(policy=policy if feed is None else policy.unpinned()),
+        session=session,
+    )
     payload: NewsPayload = "rss" if urlparse(target).path.startswith("/rss") else "html"
     return body, payload
 

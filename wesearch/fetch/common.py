@@ -111,11 +111,12 @@ def pinned_host(url: str, *, allow_private_hosts: bool) -> ValidatedHost | None:
     parsed = urlparse(url)
     if parsed.scheme not in DEFAULT_PORTS:
         raise ValueError(f"Unsupported URL scheme {parsed.scheme!r}: {url!r}.")
-    if allow_private_hosts:
-        return None
     hostname = parsed.hostname
+    # Before the private-host bypass: a hostless URL connects to localhost.
     if hostname is None:
         raise ValueError(f"URL has no host: {url!r}.")
+    if allow_private_hosts:
+        return None
     return public_host(hostname)
 
 
