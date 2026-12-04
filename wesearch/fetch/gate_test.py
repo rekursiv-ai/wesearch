@@ -734,6 +734,15 @@ def test_a_gate_kept_elsewhere_keeps_its_own_state(tmp_path: Path) -> None:
     assert FileGate().states() == {}
 
 
+def test_x_pages_are_paced_past_a_burst_of_five(clock: _Clock, gate: FileGate) -> None:
+    """Measured live: ~100 X page loads in 3 minutes rate-limited the account."""
+    start = clock.now
+    for i in range(6):
+        with gated(f"https://x.com/someone/status/{i}", egress="", gate=gate):
+            pass
+    assert 5.0 <= clock.now - start <= 8.0
+
+
 if __name__ == "__main__":
     from wesearch.lib.testing.runner import test_main
 
