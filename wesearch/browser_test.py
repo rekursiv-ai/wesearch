@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeVar
 
@@ -19,7 +19,7 @@ import pytest
 from wesearch import browser as api
 from wesearch.fetch.transport import zendriver
 from wesearch.fetch.types import FetchSession
-from wesearch.types.errors import FetchError
+from wesearch.types.errors import CooldownError, FetchError
 
 
 if TYPE_CHECKING:
@@ -72,6 +72,8 @@ class _Tab:
         self.image = base64.b64encode(b"png-image").decode()
         self.commands: list[dict[str, object]] = []
         self.clicks: list[tuple[float, float]] = []
+        self.scrolls = 0
+        self.matched: list[str] = ["first post\nline two", "second post"]
         # Chrome's ``errorText`` for a navigation that failed, e.g. DNS.
         self.navigation_error = ""
         self.snapshot: dict[str, object] = {
@@ -91,9 +93,17 @@ class _Tab:
     async def mouse_click(self, x: float, y: float) -> None:
         self.clicks.append((x, y))
 
-    async def evaluate(self, expression: str) -> object:
+    async def evaluate(self, expression: str, *, await_promise: bool = False) -> object:
         if expression == "document.readyState":
             return self.ready_state if self.ready else "loading"
+        if expression == api._SCROLL:
+            assert await_promise
+            self.scrolls += 1
+            return None
+        if expression == api._matches_script("article"):
+            return {"title": self.title, "texts": self.matched, "valid": True}
+        if expression == api._matches_script("[broken"):
+            return {"title": self.title, "texts": list[str](), "valid": False}
         assert expression == api._INSPECT
         return self.snapshot
 
@@ -196,6 +206,14 @@ class _Pool:
         self.failure: Exception | None = None
         self.mode_calls: list[tuple[Path, bool | None, bool]] = []
         self.headless = True
+        self.live_tabs: set[str] = set()
+        # The tab each sweep left to its caller, one entry per action.
+        self.sweeps: list[str] = []
+
+    async def freeze_unseen(self, browser: _Browser, *, busy: str) -> None:
+        assert browser is self.chrome
+        assert self.locks[busy].locked(), "Swept outside the acting tab's lock."
+        self.sweeps.append(busy)
 
     async def mode(
         self,
@@ -285,7 +303,14 @@ def driver(
     monkeypatch.setattr(zendriver, "get_browser_pool", get_pool, raising=False)
     monkeypatch.setattr(zendriver, "guard_requests", pool.guard, raising=False)
     monkeypatch.setattr(api, "pinned_host", _public_host, raising=False)
+    # The real probe asks a public echo service; an unknown egress is a valid key.
+    monkeypatch.setattr(api, "egress_ip", _unknown_egress, raising=False)
     return pool, session
+
+
+def _unknown_egress(session: FetchSession) -> str:
+    del session
+    return ""
 
 
 def _public_host(url: str, *, allow_private_hosts: bool) -> str:
@@ -530,6 +555,148 @@ def test_click_and_press_reach_the_selected_control(
     assert len(pool.chrome.tabs[0].element.keys) == 1
 
 
+def test_scroll_moves_the_page_then_inspects_what_loaded(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    """A feed lazy-loads posts only as the page scrolls; no other action moves it."""
+    pool, session = driver
+    result = api.browser("scroll", tab_id="existing", session=session)
+    tab = pool.chrome.tabs[0]
+    assert tab.scrolls == 1
+    assert not tab.clicks
+    assert result.text == "Signup form"
+    assert pool.guard_calls[-1]["initial_url"] == "https://example.com/account"
+
+
+@pytest.mark.parametrize("action", ["open", "navigate"])
+def test_a_page_load_takes_a_slot_at_its_sites_gate(
+    driver: tuple[_Pool, FetchSession],
+    monkeypatch: pytest.MonkeyPatch,
+    action: api.BrowserAction,
+) -> None:
+    """Measured live: ~100 X page loads in 3 minutes rate-limited the account.
+
+    WebFetch already waited its turn per site; the browser's loads did not.
+    """
+    pool, session = driver
+    slots: list[tuple[str, str, object]] = []
+
+    @contextmanager
+    def gated(url: str, *, egress: str, gate: object) -> Generator[None]:
+        slots.append((url, egress, gate))
+        assert not pool.attached
+        yield
+
+    monkeypatch.setattr(api, "gated", gated)
+
+    def egress(requested: FetchSession) -> str:
+        assert requested is session
+        return "203.0.113.7"
+
+    monkeypatch.setattr(api, "egress_ip", egress)
+    api.browser(
+        action,
+        tab_id="existing" if action == "navigate" else "",
+        url="https://example.com/next",
+        session=session,
+    )
+    assert slots == [("https://example.com/next", "203.0.113.7", session.gate)]
+    assert pool.attached
+
+
+@pytest.mark.parametrize("action", ["inspect", "scroll", "click"])
+def test_actions_that_load_no_page_take_no_slot(
+    driver: tuple[_Pool, FetchSession],
+    monkeypatch: pytest.MonkeyPatch,
+    action: api.BrowserAction,
+) -> None:
+    _, session = driver
+
+    def gated(url: str, **_kwargs: object) -> AbstractContextManager[None]:
+        raise AssertionError(f"gated {url}")
+
+    monkeypatch.setattr(api, "gated", gated)
+    api.browser(
+        action,
+        tab_id="existing",
+        selector="#email" if action == "click" else "",
+        session=session,
+    )
+
+
+def test_a_site_cooling_down_refuses_the_load_before_chrome(
+    driver: tuple[_Pool, FetchSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool, session = driver
+
+    def gated(url: str, **_kwargs: object) -> AbstractContextManager[None]:
+        raise CooldownError("example.com is cooling down for 30s.", url=url)
+
+    monkeypatch.setattr(api, "gated", gated)
+    with pytest.raises(CooldownError, match="cooling down"):
+        api.browser("open", url="https://example.com/next", session=session)
+    assert not pool.attached
+
+
+@pytest.mark.parametrize("action", ["inspect", "scroll"])
+def test_selector_scopes_text_to_each_match_without_controls(
+    driver: tuple[_Pool, FetchSession],
+    action: api.BrowserAction,
+) -> None:
+    """Measured live: inspecting one X timeline returned ~49k tokens of controls."""
+    pool, session = driver
+    result = api.browser(action, tab_id="existing", selector="article", session=session)
+    assert result.text == "[1] first post\nline two\n\n[2] second post"
+    assert result.tab is not None
+    assert result.tab.title == "Signup"
+    assert not result.elements
+    assert not result.truncated
+    assert pool.chrome.tabs[0].scrolls == (action == "scroll")
+
+
+def test_selector_matches_are_bounded_together(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    _, session = driver
+    result = api.browser(
+        "inspect",
+        tab_id="existing",
+        selector="article",
+        max_chars=9,
+        session=session,
+    )
+    assert result.text == "[1] first"
+    assert result.truncated
+
+
+def test_selector_matching_nothing_says_so(driver: tuple[_Pool, FetchSession]) -> None:
+    pool, session = driver
+    pool.chrome.tabs[0].matched = []
+    result = api.browser(
+        "inspect",
+        tab_id="existing",
+        selector="article",
+        session=session,
+    )
+    assert result.text == ""
+    assert not result.elements
+
+
+def test_invalid_selector_is_a_browser_error(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    _, session = driver
+    with pytest.raises(api.BrowserError) as caught:
+        api.browser("inspect", tab_id="existing", selector="[broken", session=session)
+    assert str(caught.value) == "Browser selector is not valid CSS."
+
+
+def test_matches_script_quotes_the_selector_as_data() -> None:
+    script = api._matches_script('a"]); alert(1); (["')
+    assert 'querySelectorAll("a\\"]); alert(1); ([\\"")' in script
+
+
 @pytest.mark.parametrize("matches", [0, 2])
 def test_controls_must_match_exactly_one_element(
     driver: tuple[_Pool, FetchSession],
@@ -600,6 +767,14 @@ def test_unknown_target_never_falls_back_to_the_active_tab(
         {"action": "tabs", "tab_id": "existing"},
         {"action": "tabs", "url": "https://example.com/"},
         {"action": "click", "tab_id": "existing"},
+        {"action": "scroll"},
+        {"action": "screenshot", "tab_id": "existing", "selector": "#email"},
+        {
+            "action": "navigate",
+            "tab_id": "existing",
+            "url": "https://example.com/",
+            "selector": "#email",
+        },
         {
             "action": "press",
             "tab_id": "existing",
@@ -662,6 +837,34 @@ def test_actions_apply_the_shared_request_guard(
     assert guard["initial_url"] == "https://example.com/account"
     assert guard["allow_private_hosts"] is False
     assert guard["headers"] == {}
+    # A tab a person can see is left running, and recorded where the pool sweeps.
+    assert guard["live_tabs"] is pool.live_tabs
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_every_action_sweeps_tabs_left_live_that_it_may_now_hide(
+    driver: tuple[_Pool, FetchSession],
+    fails: bool,
+) -> None:
+    """Measured live: a frozen tab on screen is blank; one left live must be re-frozen.
+
+    An action that fails may still have opened a tab in front.
+    """
+    pool, session = driver
+    pool.chrome.tabs[0].ready = not fails
+    if fails:
+        with pytest.raises(api.BrowserError):
+            api.browser("inspect", tab_id="existing", timeout_sec=0.01, session=session)
+    else:
+        api.browser("inspect", tab_id="existing", session=session)
+    assert pool.sweeps == ["existing"]
+
+
+def test_closing_a_live_tab_forgets_it(driver: tuple[_Pool, FetchSession]) -> None:
+    pool, session = driver
+    pool.live_tabs.add("existing")
+    api.browser("close", tab_id="existing", session=session)
+    assert "existing" not in pool.live_tabs
 
 
 @pytest.mark.parametrize("failure", [TimeoutError("private"), RuntimeError("private")])

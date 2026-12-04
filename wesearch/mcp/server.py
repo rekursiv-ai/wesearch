@@ -506,7 +506,7 @@ def web_browser(
       action: Browser action; see the parameter list below.
       tab_id: Stable tab target id, except for tabs/open/mode.
       url: Public HTTP(S) destination for open/navigate.
-      selector: CSS selector for click/fill/press.
+      selector: CSS selector for click/fill/press; scopes inspect/scroll text.
       text: Replacement field contents for fill; may be sensitive.
       key: Key for press; see the parameter list below.
       mode: Requested headed/headless mode; omit to report actual mode.

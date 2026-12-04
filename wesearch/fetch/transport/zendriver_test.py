@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import fcntl
 import inspect
+import logging
 import os
 import re
 import selectors
@@ -30,7 +31,7 @@ import time
 
 from treekle import from_plain
 from zendriver import Browser, Config, Tab
-from zendriver.cdp import fetch, network, page, security, target
+from zendriver.cdp import fetch, network, page, runtime, security, target
 from zendriver.core.browser import CookieJar
 from zendriver.core.config import find_executable
 from zendriver.core.connection import ProtocolException
@@ -296,6 +297,10 @@ class _FakeTab:
         self._is_parsing = False
         self._page_attached = True
         self._paused: dict[str, fetch.RequestPaused] = {}
+        # What Chrome reports for the tab: its browser's user agent, and the
+        # tab's visibility as an isolated world reads it.
+        self.user_agent = "Mozilla/5.0 (X11; Linux x86_64) Chrome/158.0.0.0"
+        self.visibility = "hidden"
 
     def add_handler(
         self,
@@ -416,6 +421,17 @@ class _FakeTab:
                     transition_type=page.TransitionType.TYPED,
                 ),
             ]
+        if method == "Browser.getVersion":
+            return ("1.3", "Chrome/158.0.0.0", "@0", self.user_agent, "15.8")
+        if method == "Page.createIsolatedWorld":
+            return runtime.ExecutionContextId(7)
+        if method == "Runtime.evaluate":
+            assert params == {
+                "expression": "document.visibilityState",
+                "contextId": 7,
+                "returnByValue": True,
+            }
+            return runtime.RemoteObject(type_="string", value=self.visibility), None
         request_id = from_plain(params.get("requestId"), str, default="")
         if method == "Fetch.continueRequest" and request_id:
             self.continued_requests.append(request_id)
@@ -572,6 +588,8 @@ class _FakeBrowser:
         self.gets: list[str] = []
         self.stop_calls: int = 0
         self.last_tab: _FakeTab | None = None
+        # The tabs the connection knows, as ``Browser.tabs`` lists them.
+        self.tabs: list[_FakeTab] = []
 
     async def get(self, url: str, new_tab: bool = False) -> _FakeTab:
         assert new_tab is True
@@ -2936,6 +2954,68 @@ async def test_a_guarded_page_runs_script_only_while_guarded() -> None:
     assert tab.wire_commands[0]["method"] == "Fetch.enable"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_agent", "visibility", "left_live"),
+    [
+        ("Mozilla/5.0 (X11; Linux x86_64) Chrome/158.0.0.0", "visible", True),
+        ("Mozilla/5.0 (X11; Linux x86_64) Chrome/158.0.0.0", "hidden", False),
+        ("Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/158.0.0.0", "visible", False),
+    ],
+)
+async def test_a_tab_a_person_can_see_is_left_running(
+    user_agent: str,
+    visibility: str,
+    left_live: bool,
+) -> None:
+    """Measured live: a tab frozen while on screen shows blank until a tab switch.
+
+    Only a headed Chrome's front tab can be seen; headless, every tab is frozen.
+    """
+    tab = _FakeTab(content="ok", href="")
+    tab.user_agent = user_agent
+    tab.visibility = visibility
+    # Recorded live before, so a freeze must also forget it.
+    live_tabs = {_TAB_ID, "other"}
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+        live_tabs=live_tabs,
+    ):
+        pass
+    frozen = ("Page.setWebLifecycleState", {"state": "frozen"})
+    sent = [
+        (c["method"], from_plain(c.get("params"), dict[str, object], default={}))
+        for c in tab.wire_commands
+    ]
+    assert (frozen in sent) is not left_live
+    assert live_tabs == ({_TAB_ID, "other"} if left_live else {"other"})
+
+
+@pytest.mark.asyncio
+async def test_a_tab_whose_visibility_cannot_be_read_counts_as_unseen() -> None:
+    """Any doubt freezes: a page Chrome dropped mid-check has no timers to run."""
+    tab = _NoWorldTab(content="ok", href="")
+    tab.visibility = "visible"
+    assert not await zendriver.on_screen(cast(Tab, tab))
+
+
+class _NoWorldTab(_FakeTab):
+    """A tab whose page Chrome cannot make an isolated world in: it has none."""
+
+    @override
+    async def send(self, command: object) -> object:
+        reply = await super().send(command)
+        sent = self.wire_commands[-1]
+        if sent["method"] == "Page.createIsolatedWorld":
+            raise _cdp_error(
+                "Page.createIsolatedWorld",
+                params={},
+                message="Not attached to an active page",
+            )
+        return reply
+
+
 def test_a_page_chrome_dropped_is_not_frozen_over_the_loads_error() -> None:
     """A navigation Chrome abandons leaves no page, and a frozen-state change fails.
 
@@ -4461,6 +4541,85 @@ def test_pool_shutdown_spends_one_budget_across_every_connection(
     pool.shutdown(budget_sec=5.0)
 
     assert [browser.connection.closed for browser in browsers] == [True, False, False]
+
+
+def _tab_showing(tab_id: str, visibility: str) -> _FakeTab:
+    tab = _FakeTab(content="ok", href="")
+    tab.target_id = tab_id
+    tab.visibility = visibility
+    return tab
+
+
+def _frozen(tab: _FakeTab) -> bool:
+    return any(
+        c["method"] == "Page.setWebLifecycleState"
+        and c.get("params") == {"state": "frozen"}
+        for c in tab.wire_commands
+    )
+
+
+def test_a_live_tab_no_one_sees_any_more_is_frozen() -> None:
+    """A newer tab in front hides the one an earlier action left running."""
+    pool = BrowserPool()
+    browser = _FakeBrowser()
+    browser.tabs = [
+        _tab_showing("seen", "visible"),
+        _tab_showing("covered", "hidden"),
+        _tab_showing("busy", "hidden"),
+        _tab_showing("current", "hidden"),
+    ]
+    pool.live_tabs = {"seen", "covered", "busy", "current", "closed"}
+
+    async def sweep() -> None:
+        async with pool.tab_lock("busy"):
+            await pool.freeze_unseen(cast(Browser, browser), busy="current")
+
+    try:
+        pool.run(sweep(), timeout_sec=5)
+    finally:
+        pool.shutdown()
+    assert {tab.target_id for tab in browser.tabs if _frozen(tab)} == {"covered"}
+    # A closed tab is forgotten; one another action holds is left to it.
+    assert pool.live_tabs == {"seen", "busy", "current"}
+
+
+def test_a_failed_freeze_at_shutdown_still_disconnects(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pool = BrowserPool()
+    browser = _FakeBrowser()
+    stuck = _UnfreezableTab(content="ok", href="")
+    stuck.target_id = "stuck"
+    browser.tabs = [stuck]
+    pool._browsers["profile"] = cast(Browser, browser)
+    pool.live_tabs.add("stuck")
+    with caplog.at_level(logging.WARNING):
+        pool.shutdown(budget_sec=5.0)
+    assert browser.connection.closed
+    assert "freezing live tabs failed during shutdown" in caplog.text
+
+
+def test_a_new_pool_runs_its_loop_on_a_daemon_thread_with_nothing_live() -> None:
+    """A non-daemon loop thread would hold the interpreter open at exit."""
+    pool = BrowserPool()
+    try:
+        assert pool._thread.daemon
+        assert pool._thread.is_alive()
+        assert pool.live_tabs == set()
+    finally:
+        pool.shutdown()
+
+
+def test_shutdown_freezes_every_tab_it_left_running() -> None:
+    """With this process gone, nothing would re-freeze a tab once it is hidden."""
+    pool = BrowserPool()
+    browser = _FakeBrowser()
+    browser.tabs = [_tab_showing("seen", "visible"), _tab_showing("other", "visible")]
+    pool._browsers["profile"] = cast(Browser, browser)
+    pool.live_tabs.add("seen")
+    pool.shutdown(budget_sec=5.0)
+    assert [_frozen(tab) for tab in browser.tabs] == [True, False]
+    assert not pool.live_tabs
 
 
 class _Launched:

@@ -34,7 +34,7 @@ class BrowserParamsSchema(Schema):
     action = Field[BrowserAction](
         annotation=BrowserAction,
         required=True,
-        description="List tabs, open, navigate, inspect, click, fill, press, screenshot, close, or report/change Chrome mode.",
+        description="List tabs, open, navigate, inspect, click, fill, press, scroll down one screen and inspect, screenshot, close, or report/change Chrome mode.",
     )
     tab_id = Field[str](
         annotation=str,
@@ -49,7 +49,7 @@ class BrowserParamsSchema(Schema):
     selector = Field[str](
         annotation=str,
         default="",
-        description="CSS selector from inspection for click/fill/press.",
+        description="CSS selector: the one control for click/fill/press; for inspect/scroll, return only each match's numbered text (e.g. 'article'), not the whole page and its controls.",
     )
     text = Field[str](
         annotation=str,

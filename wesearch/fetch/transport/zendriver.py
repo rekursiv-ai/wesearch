@@ -74,8 +74,10 @@ __all__ = [
     "BrowserPool",
     "BrowserUnavailableError",
     "fetch_zendriver",
+    "freeze",
     "get_browser_pool",
     "guard_requests",
+    "on_screen",
     "open_agent_tab",
     "open_window",
 ]
@@ -194,11 +196,14 @@ async def guard_requests(
     initial_url: str = "",
     max_redirects: int = 10,
     on_redirect: Callable[[str], None] = ignore,
+    live_tabs: set[str] | None = None,
 ) -> AsyncGenerator[_RequestGuard]:
     """Intercept requests for one operation without taking ownership of its tab.
 
     Policy refusals abort subresources and iframes locally; a refused page
-    navigation fails the operation.
+    navigation fails the operation. The page is frozen after, so its timers
+    cannot navigate it unguarded -- unless ``live_tabs`` is given and a person
+    can see it (:func:`on_screen`), when its id goes in ``live_tabs`` instead.
 
     Args:
       tab: Tab whose actions the caller serializes.
@@ -209,6 +214,8 @@ async def guard_requests(
       initial_url: Original navigation URL, never inferred from event order.
       max_redirects: Maximum document hops away from the current URL.
       on_redirect: Callback before following each document hop; raising aborts it.
+      live_tabs: Where to record the tab, left running, when a person can see
+        it; ``None`` freezes it regardless.
 
     Yields:
       guard: Await ``drain()`` before trusting an action's successful output.
@@ -227,6 +234,7 @@ async def guard_requests(
         initial_url=initial_url,
         max_redirects=max_redirects,
         on_redirect=on_redirect,
+        live_tabs=live_tabs,
     )
     register = cast(
         Callable[[type[object], Callable[..., object]], None],
@@ -262,6 +270,63 @@ async def guard_requests(
         remove(zendriver.cdp.network.RequestWillBeSent, guard.on_document)
         remove(zendriver.cdp.page.FrameNavigated, guard.on_navigated)
         await guard.finish()
+
+
+async def on_screen(tab: zendriver.Tab) -> bool:
+    """Return whether a person can see ``tab``: Chrome is headed and it is in front.
+
+    Measured on Chrome 158, headed and headless: only each window's front tab
+    reads ``visible``. Read in an isolated world, since a page can redefine its
+    own ``document.visibilityState``; and headless, no tab is seen.
+
+    Args:
+      tab: The tab.
+
+    Returns:
+      shown: ``False`` also when Chrome cannot say, so doubt freezes.
+
+    """
+    try:
+        _, _, _, user_agent, _ = await tab.send(zendriver.cdp.browser.get_version())
+        if "HeadlessChrome/" in user_agent:
+            return False
+        world = await tab.send(
+            zendriver.cdp.page.create_isolated_world(
+                zendriver.cdp.page.FrameId(str(tab.target_id)),
+                world_name="wesearch",
+            ),
+        )
+        shown, _ = await tab.send(
+            zendriver.cdp.runtime.evaluate(
+                "document.visibilityState",
+                context_id=world,
+                return_by_value=True,
+            ),
+        )
+    except connection.ProtocolException:
+        return False
+    # `zendriver` types a returned value as ``Any``; this one is a string.
+    return cast(object, shown.value) == "visible"
+
+
+async def freeze(tab: zendriver.Tab) -> None:
+    """Stop ``tab``'s page running, so its timers cannot navigate it unguarded.
+
+    Chrome thaws it again when a person switches to it (measured, Chrome 158).
+
+    Args:
+      tab: The tab.
+
+    Raises:
+      ProtocolException: Chrome refused for a reason other than having no page.
+
+    """
+    try:
+        await tab.send(zendriver.cdp.page.set_web_lifecycle_state("frozen"))
+    except connection.ProtocolException as error:
+        # No page, no timers. zendriver appends the command to the message.
+        if not str(error).startswith("Not attached to an active page"):
+            raise
 
 
 async def open_agent_tab(browser: zendriver.Browser) -> zendriver.Tab:
@@ -328,6 +393,8 @@ class BrowserPool:
         self._connect_lock = asyncio.Lock()
         self.targets_lock = asyncio.Lock()
         self._tab_locks: dict[str, asyncio.Lock] = {}
+        self.live_tabs: set[str] = set()
+        """Tabs an action left running because a person could see them."""
         self._lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._run_loop,
@@ -339,6 +406,33 @@ class BrowserPool:
     def tab_lock(self, tab_id: str) -> asyncio.Lock:
         """Return the lock serializing actions on ``tab_id`` on the pool's loop."""
         return self._tab_locks.setdefault(tab_id, asyncio.Lock())
+
+    async def freeze_unseen(self, browser: zendriver.Browser, *, busy: str) -> None:
+        """Freeze each tab left running that no person sees any more.
+
+        A newer tab in front, or a person switching away, hides one; else it
+        would run unguarded until its next action.
+
+        Args:
+          browser: The connection the tabs were acted on through.
+          busy: The tab the caller holds; its own action decides it.
+
+        """
+        for tab_id in sorted(self.live_tabs - {busy}):
+            lock = self.tab_lock(tab_id)
+            # Another action holds it, and decides it as it finishes.
+            if lock.locked():
+                continue
+            async with lock:
+                tab = next(
+                    (t for t in browser.tabs if str(t.target_id) == tab_id),
+                    None,
+                )
+                if tab is not None and await on_screen(tab):
+                    continue
+                if tab is not None:
+                    await freeze(tab)
+                self.live_tabs.discard(tab_id)
 
     def run(self, coro: Coroutine[object, object, _T], *, timeout_sec: float = 0) -> _T:
         """Run ``coro`` on the pool's loop; return its result.
@@ -477,6 +571,16 @@ class BrowserPool:
             devtools = browser.connection
             if remaining <= 0 or devtools is None:
                 continue
+            # With this process gone, nothing would re-freeze a tab it left running.
+            if self.live_tabs:
+                try:
+                    self.run(self._freeze_live(browser), timeout_sec=remaining)
+                except Exception:
+                    logger.warning(
+                        "freezing live tabs failed during shutdown",
+                        exc_info=True,
+                    )
+                remaining = deadline - time.monotonic()
             # Not ``Browser.stop``: it closes Chrome for every attached process.
             try:
                 self.run(devtools.aclose(), timeout_sec=remaining)
@@ -494,6 +598,13 @@ class BrowserPool:
             closer.start()
             closer.join()
         self._tab_locks.clear()
+
+    async def _freeze_live(self, browser: zendriver.Browser) -> None:
+        """Freeze every tab this process left running, seen or not."""
+        for tab in browser.tabs:
+            if str(tab.target_id) in self.live_tabs:
+                await freeze(tab)
+                self.live_tabs.discard(str(tab.target_id))
 
     def _run_loop(self) -> None:
         """Run the pool's loop until :meth:`shutdown`."""
@@ -1092,7 +1203,6 @@ def _start_shared_chrome(
                             else ["about:blank"]
                         ),
                     ],
-                    unit="",
                 ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -1151,9 +1261,11 @@ class _RequestGuard:
         initial_url: str,
         max_redirects: int,
         on_redirect: Callable[[str], None],
+        live_tabs: set[str] | None,
     ) -> None:
         self._tab = tab
         self._deadline = deadline
+        self._live_tabs = live_tabs
         self._allow_private_hosts = allow_private_hosts
         self._credentials = {
             k: v for k, v in headers.items() if k.lower() in ORIGIN_BOUND
@@ -1436,13 +1548,12 @@ class _RequestGuard:
                 )
             if tasks or self._errors:
                 await self._tab.send(zendriver.cdp.page.stop_loading())
-            # Unfrozen, a page's timers navigate it unguarded between actions.
-            try:
-                await self._tab.send(
-                    zendriver.cdp.page.set_web_lifecycle_state("frozen"),
-                )
-            except connection.ProtocolException as error:
-                # No page, no timers. zendriver appends the command to the message.
-                if not str(error).startswith("Not attached to an active page"):
-                    raise
+            # Frozen on screen, a page shows blank; one a person sees runs anyway,
+            # since Chrome thaws a frozen tab the moment it is shown.
+            if self._live_tabs is not None and await on_screen(self._tab):
+                self._live_tabs.add(str(self._tab.target_id))
+            else:
+                await freeze(self._tab)
+                if self._live_tabs is not None:
+                    self._live_tabs.discard(str(self._tab.target_id))
             await self._tab.send(zendriver.cdp.fetch.disable())
