@@ -206,6 +206,14 @@ class _Pool:
         self.failure: Exception | None = None
         self.mode_calls: list[tuple[Path, bool | None, bool]] = []
         self.headless = True
+        self.live_tabs: set[str] = set()
+        # The tab each sweep left to its caller, one entry per action.
+        self.sweeps: list[str] = []
+
+    async def freeze_unseen(self, browser: _Browser, *, busy: str) -> None:
+        assert browser is self.chrome
+        assert self.locks[busy].locked(), "Swept outside the acting tab's lock."
+        self.sweeps.append(busy)
 
     async def mode(
         self,
@@ -829,6 +837,34 @@ def test_actions_apply_the_shared_request_guard(
     assert guard["initial_url"] == "https://example.com/account"
     assert guard["allow_private_hosts"] is False
     assert guard["headers"] == {}
+    # A tab a person can see is left running, and recorded where the pool sweeps.
+    assert guard["live_tabs"] is pool.live_tabs
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_every_action_sweeps_tabs_left_live_that_it_may_now_hide(
+    driver: tuple[_Pool, FetchSession],
+    fails: bool,
+) -> None:
+    """Measured live: a frozen tab on screen is blank; one left live must be re-frozen.
+
+    An action that fails may still have opened a tab in front.
+    """
+    pool, session = driver
+    pool.chrome.tabs[0].ready = not fails
+    if fails:
+        with pytest.raises(api.BrowserError):
+            api.browser("inspect", tab_id="existing", timeout_sec=0.01, session=session)
+    else:
+        api.browser("inspect", tab_id="existing", session=session)
+    assert pool.sweeps == ["existing"]
+
+
+def test_closing_a_live_tab_forgets_it(driver: tuple[_Pool, FetchSession]) -> None:
+    pool, session = driver
+    pool.live_tabs.add("existing")
+    api.browser("close", tab_id="existing", session=session)
+    assert "existing" not in pool.live_tabs
 
 
 @pytest.mark.parametrize("failure", [TimeoutError("private"), RuntimeError("private")])

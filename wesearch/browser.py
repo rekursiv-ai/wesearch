@@ -286,6 +286,7 @@ async def _perform(
             info = (await _live_tabs(chrome))[str(tab.target_id)]
             if action == "close":
                 await tab.close()
+                pool.live_tabs.discard(str(tab.target_id))
                 return BrowserResult(tab=info)
             initial_url = url if action in ("open", "navigate") else info.url
             pinned_host(initial_url, allow_private_hosts=False)
@@ -296,6 +297,8 @@ async def _perform(
                     allow_private_hosts=False,
                     headers={},
                     deadline=deadline,
+                    # A person watching the tab sees it, not a frozen blank.
+                    live_tabs=pool.live_tabs,
                 ) as guard:
                     if action in ("open", "navigate"):
                         await guard.navigate(url)
@@ -334,6 +337,9 @@ async def _perform(
                 if action == "open":
                     await tab.close()
                 raise
+            finally:
+                # This tab, newly in front, may hide one an earlier action left live.
+                await pool.freeze_unseen(chrome, busy=str(tab.target_id))
 
 
 async def _control(
