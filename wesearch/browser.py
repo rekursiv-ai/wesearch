@@ -7,6 +7,7 @@ calls and session disconnects, and close only through an explicit close action.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast
@@ -16,9 +17,11 @@ import base64
 import binascii
 import math
 
-from treekle import from_plain
+from treekle import from_plain, json_dumps
 
 from wesearch.fetch.common import pinned_host
+from wesearch.fetch.fetch import egress_ip
+from wesearch.fetch.gate import gated
 from wesearch.fetch.session import default_session
 from wesearch.fetch.transport import zendriver
 from wesearch.types.errors import FetchError
@@ -60,6 +63,7 @@ BrowserAction = Literal[
     "click",
     "fill",
     "press",
+    "scroll",
     "screenshot",
     "close",
     "mode",
@@ -119,10 +123,12 @@ def browser(
 
     Args:
       action: List tabs, open or navigate a page, inspect it, click or fill a
-        control, press a key, capture a screenshot, close a tab, or control mode.
+        control, press a key, scroll down one screen, capture a screenshot,
+        close a tab, or control mode.
       tab_id: Stable target id; required except for tabs, open, and mode.
       url: Public HTTP(S) destination; required for open/navigate only.
-      selector: CSS selector from inspection; required for click/fill/press.
+      selector: CSS selector; required for click/fill/press. For inspect/scroll,
+        returns each match's numbered text instead of the page and its controls.
       text: Replacement field contents for fill, including an empty string.
       key: Enter, Tab, Escape, Backspace, Delete, or an Arrow key for press.
       mode: Headed or headless for the mode action; omitted reports actual mode.
@@ -157,37 +163,45 @@ def browser(
         pinned_host(url, allow_private_hosts=False)
     session = session or default_session()
     pool = zendriver.get_browser_pool(session)
-    try:
-        return pool.run(
-            _perform(
-                pool,
-                session,
-                action,
-                tab_id=tab_id,
-                url=url,
-                selector=selector,
-                text=text,
-                key=key,
-                mode=mode,
-                restart=restart,
-                max_chars=max_chars,
-                timeout_sec=timeout_sec,
-            ),
-            # Let the action's timeout finish interception cleanup before this waiter expires.
-            timeout_sec=timeout_sec + 30,
-        )
-    except TimeoutError as error:
-        raise BrowserError(
-            f"Browser {action} timed out after {timeout_sec:g} seconds.",
-        ) from error
-    except (BrowserError, FetchError, ValueError):
-        raise
-    except zendriver.BrowserUnavailableError as error:
-        raise BrowserError(str(error)) from error
-    except Exception as error:
-        raise BrowserError(
-            f"Browser {action} failed ({type(error).__name__}).",
-        ) from error
+    # A page load waits its turn at the site's gate, as every fetch does; a 429
+    # or bot wall it meets locks the site for both.
+    with (
+        gated(url, egress=egress_ip(session), gate=session.gate)
+        if url
+        else nullcontext()
+    ):
+        try:
+            return pool.run(
+                _perform(
+                    pool,
+                    session,
+                    action,
+                    tab_id=tab_id,
+                    url=url,
+                    selector=selector,
+                    text=text,
+                    key=key,
+                    mode=mode,
+                    restart=restart,
+                    max_chars=max_chars,
+                    timeout_sec=timeout_sec,
+                ),
+                # Let the action's timeout finish interception cleanup before this
+                # waiter expires.
+                timeout_sec=timeout_sec + 30,
+            )
+        except TimeoutError as error:
+            raise BrowserError(
+                f"Browser {action} timed out after {timeout_sec:g} seconds.",
+            ) from error
+        except (BrowserError, FetchError, ValueError):
+            raise
+        except zendriver.BrowserUnavailableError as error:
+            raise BrowserError(str(error)) from error
+        except Exception as error:
+            raise BrowserError(
+                f"Browser {action} failed ({type(error).__name__}).",
+            ) from error
 
 
 def _validate(
@@ -211,8 +225,12 @@ def _validate(
         raise ValueError("tab_id is required only for actions on an existing tab.")
     if bool(url) != (action in ("open", "navigate")):
         raise ValueError("url is required only for open/navigate.")
-    if bool(selector) != (action in ("click", "fill", "press")):
-        raise ValueError("selector is required only for click/fill/press.")
+    if action in ("click", "fill", "press") and not selector:
+        raise ValueError("selector is required for click/fill/press.")
+    if selector and action not in ("click", "fill", "press", "inspect", "scroll"):
+        raise ValueError(
+            "selector is accepted only for click/fill/press/inspect/scroll.",
+        )
     if text and action != "fill":
         raise ValueError("text is accepted only for fill.")
     if (action == "press" and key not in _KEY_NAMES) or (action != "press" and key):
@@ -283,6 +301,8 @@ async def _perform(
                         await guard.navigate(url)
                     elif action in ("click", "fill", "press"):
                         await _control(tab, action, selector, text, key)
+                    elif action == "scroll":
+                        await tab.evaluate(_SCROLL, await_promise=True)
                     await _ready(tab)
                     await guard.drain()
                     if action == "screenshot":
@@ -290,9 +310,13 @@ async def _perform(
                             tab=info,
                             screenshot=await _screenshot(tab),
                         )
-                    snapshot = from_plain(
-                        cast(object, await tab.evaluate(_INSPECT)),
-                        _Snapshot,
+                    snapshot = (
+                        await _matches(tab, selector)
+                        if selector and action in ("inspect", "scroll")
+                        else from_plain(
+                            cast(object, await tab.evaluate(_INSPECT)),
+                            _Snapshot,
+                        )
                     )
                     landed = await guard.page_url()
                     pinned_host(landed, allow_private_hosts=False)
@@ -359,6 +383,31 @@ async def _fill(tab: Tab, element: Element, text: str) -> None:
     await tab.send(cdp.input_.insert_text(text))
 
 
+async def _matches(tab: Tab, selector: str) -> _Snapshot:
+    """Return each match's visible text, numbered, without the page's controls."""
+    found = from_plain(
+        cast(object, await tab.evaluate(_matches_script(selector))),
+        _Matches,
+    )
+    if not found.valid:
+        raise BrowserError("Browser selector is not valid CSS.")
+    return _Snapshot(
+        title=found.title,
+        text="\n\n".join(f"[{i}] {text}" for i, text in enumerate(found.texts, 1)),
+        elements=(),
+    )
+
+
+def _matches_script(selector: str) -> str:
+    # The selector is model-written: it enters the page only as a JSON string.
+    return f"""(() => {{
+  let found;
+  try {{ found = [...document.querySelectorAll({json_dumps(selector)})]; }}
+  catch (error) {{ return {{ title: document.title, texts: [], valid: false }}; }}
+  return {{ title: document.title, texts: found.map(el => el.innerText.trim()), valid: true }};
+}})()"""
+
+
 async def _screenshot(tab: Tab) -> bytes:
     try:
         return base64.b64decode(await tab.screenshot_b64(format="png"), validate=True)
@@ -415,6 +464,13 @@ class _Snapshot:
     elements: tuple[BrowserElement, ...]
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Matches:
+    title: str
+    texts: tuple[str, ...]
+    valid: bool
+
+
 _KEY_NAMES: Final = MappingProxyType(
     {
         "Enter": "ENTER",
@@ -430,15 +486,44 @@ _KEY_NAMES: Final = MappingProxyType(
 )
 
 
+# Waits for the page to grow, not a fixed sleep: a feed fetches its next posts
+# only after the scroll, and inspecting at once returns the old screen. Timers
+# in a background tab fire at most once a second, so the cap is in polls.
+_SCROLL: Final = r"""new Promise(resolve => {
+  const height = document.documentElement.scrollHeight;
+  window.scrollBy(0, Math.round(window.innerHeight * 0.9));
+  let polls = 0;
+  const poll = () => (document.documentElement.scrollHeight !== height || ++polls >= 8)
+    ? resolve(null) : setTimeout(poll, 250);
+  setTimeout(poll, 250);
+})"""
+
+
 _INSPECT: Final = r"""(() => {
+  const unique = s => document.querySelectorAll(s).length === 1;
+  // A page's own handle for a node -- id, test id, label, form name, link --
+  // is short and survives a re-render; an nth-of-type path from <html> is neither.
+  const named = node => {
+    if (node.id && unique('#' + CSS.escape(node.id))) return '#' + CSS.escape(node.id);
+    const tag = node.tagName.toLowerCase();
+    for (const name of ['data-testid', 'aria-label', 'name', 'href']) {
+      const value = node.getAttribute(name);
+      const s = value && tag + '[' + name + '="' + value.replace(/["\\]/g, '\\$&') + '"]';
+      if (s && unique(s)) return s;
+    }
+    return '';
+  };
   const selector = el => {
-    if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1)
-      return '#' + CSS.escape(el.id);
+    const own = named(el);
+    if (own) return own;
     const path = [];
     for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      const anchor = node === el ? '' : named(node);
+      if (anchor) { path.unshift(anchor); break; }
       const tag = node.tagName.toLowerCase();
       const siblings = node.parentElement ? [...node.parentElement.children].filter(x => x.tagName === node.tagName) : [node];
       path.unshift(tag + ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')');
+      if (unique(path.join(' > '))) break;
     }
     return path.join(' > ');
   };

@@ -1092,7 +1092,6 @@ def _start_shared_chrome(
                             else ["about:blank"]
                         ),
                     ],
-                    unit="",
                 ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
