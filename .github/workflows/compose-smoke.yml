@@ -1,0 +1,51 @@
+name: Compose smoke test
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: wesearch-smoke
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker compose build
+
+      - name: Check Chromium is installed
+        run: docker compose run --rm -T --no-deps --entrypoint chromium wesearch --version
+
+      - name: Start the stdio MCP server and list tools
+        run: |
+          docker compose run --rm -T --no-deps --entrypoint python wesearch - <<'PY'
+          import asyncio
+
+          from mcp import ClientSession, StdioServerParameters
+          from mcp.client.stdio import stdio_client
+
+          async def main():
+              server = StdioServerParameters(command="wesearch-mcp")
+              async with asyncio.timeout(20), stdio_client(server) as (reader, writer):
+                  async with ClientSession(reader, writer) as client:
+                      await client.initialize()
+                      tools = {tool.name for tool in (await client.list_tools()).tools}
+                      assert {"web_search", "web_fetch", "web_browser", "paper_search"} <= tools, tools
+                      print(f"MCP server advertised {len(tools)} tools")
+
+          asyncio.run(main())
+          PY
+
+      - name: Remove the smoke test volumes
+        if: always()
+        run: docker compose down --volumes

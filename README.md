@@ -14,7 +14,7 @@ A wascally web research toolkit for agents; web search, web fetch, and publicati
 uv add wesearch
 ```
 
-See [Install](#install) for additional details.
+See [Install](#install) or [Docker Compose](#docker-compose) for additional details.
 
 `wesearch` is a synchronous, batteries-included library for programmatic web access: run a
 search, fetch a page through a real-browser fingerprint, extract content, and look up scholarly
@@ -114,6 +114,44 @@ Or with pip,
 ```bash
 python -m pip install wesearch
 ```
+
+### Docker Compose
+
+The default image includes `wesearch-mcp` and Chromium. Build it from this
+checkout, then register the Compose command with a host-side MCP client. For
+example, run these commands from the checkout to register it with Sagent:
+
+```bash
+docker compose build
+sagent mcp add -s user wesearch -- docker compose -f "$PWD/compose.yaml" run --rm --no-deps -T wesearch
+sagent mcp get wesearch
+```
+
+The client launches a container per connection and exchanges MCP messages
+over stdin and stdout. Keep `-T` so Compose leaves the protocol stream intact.
+For plain Docker, use `docker build -t wesearch .` and configure the client to
+launch `docker run --rm -i --init --shm-size=256m -v wesearch-data:/var/lib/wesearch wesearch`.
+[Docker Compose run options](https://docs.docker.com/reference/cli/docker/compose/run/)
+
+Compose forwards the optional [provider settings](#api-keys--configuration)
+from your environment or `.env`. The `wesearch-data` volume preserves cookies,
+browser profiles, and cached PDFs. Files such as PDFs are returned as container
+paths, so mount shared storage if the MCP client also needs to read them. Use
+separate volumes for containers that run Chromium concurrently. Chromium runs
+as a non-root user and requires a host security profile that permits its
+sandbox. [Chromium sandbox guidance](https://playwright.dev/docs/docker#crawling-and-scraping)
+
+For an image without Chromium, set `WESEARCH_BUILD_TARGET=slim` in Compose's
+`.env` and rebuild, or pass `--target slim` to `docker build`. Use this variant
+for requests that use HTTP transports without launching a browser.
+
+#### Using the image on Coolify
+
+`wesearch-mcp` serves stdio and exits when its MCP client disconnects. Launch
+it from the client or from a job that supplies stdin. Coolify's HTTPS domains
+route to HTTP listeners and cannot expose this command as a remote MCP URL.
+Set provider keys at runtime and preserve the `wesearch-data` volume if you
+run the image on a Coolify-managed host. [Coolify domains](https://coolify.io/docs/core/networking/domains)
 
 ## Transports
 
