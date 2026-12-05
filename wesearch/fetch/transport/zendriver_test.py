@@ -974,10 +974,60 @@ class _CrossSiteFrames(BaseHTTPRequestHandler):
         del format, args
 
 
+@pytest.fixture(autouse=True)
+def _real_chrome_when_marked(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Give a test marked ``browser_zendriver`` a real Chrome, paged in already."""
+    if cast(pytest.Item, request.node).get_closest_marker("browser_zendriver") is None:
+        return
+    # The stubs first, so these undo them rather than the other way round.
+    request.getfixturevalue("_stub_browser_discovery")
+    _undo_browser_stubs(monkeypatch)
+    request.getfixturevalue("_paged_in_chrome")
+
+
+# A fresh CI runner's first Chrome launch pages Chrome in from disk: the first
+# real-Chrome test took 1.93-30.12s over 33 jobs (2026-12-03), and failed at the
+# fetch's 30s, which also bounds its launch. One launch here, under the launch's own
+# budget, pages it in before any real-Chrome test times anything.
+@pytest.fixture(scope="session")
+def _paged_in_chrome(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Launch Chrome once and stop it, so every later launch starts from memory."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _undo_browser_stubs(monkeypatch)
+        zendriver._shared_chrome(
+            tmp_path_factory.mktemp("paged-in") / "profile",
+            headless=True,
+        )
+    BrowserPool().shutdown(stop_launched=True)
+
+
+@pytest.fixture
+def chrome_session(tmp_path: Path) -> Generator[FetchSession]:
+    """Yield a session on its own profile, closed after the test."""
+    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def _undo_browser_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point this module's browser stubs back at the real Chrome; skip without one."""
+    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
+    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
+    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
+    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
+    _launchable_chrome_or_skip()
+    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
+
+
 @pytest.mark.browser_zendriver
 def test_chrome_keeps_a_public_pages_frames_off_the_private_network(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    chrome_session: FetchSession,
 ) -> None:
     """The shared Chrome, as launched, refuses a frame's private request by itself.
 
@@ -985,12 +1035,6 @@ def test_chrome_keeps_a_public_pages_frames_off_the_private_network(
     the frame in a target of its own. Its Local Network Access covers them; the
     test marks the two servers public, as an internet page would be.
     """
-    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
-    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
-    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
-    _launchable_chrome_or_skip()
-    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
     monkeypatch.setattr(_CrossSiteFrames, "served", [])
     outer = ThreadingHTTPServer(("127.0.0.1", 0), _CrossSiteFrames)
     frame = ThreadingHTTPServer(("127.0.0.4", 0), _CrossSiteFrames)
@@ -1021,15 +1065,13 @@ def test_chrome_keeps_a_public_pages_frames_off_the_private_network(
     ]
     for thread in threads:
         thread.start()
-    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
     try:
         zendriver.fetch_zendriver(
             f"http://127.0.0.1:{outer.server_port}/",
             allow_private_hosts=True,
-            session=session,
+            session=chrome_session,
         )
     finally:
-        session.close()
         for server in servers:
             server.shutdown()
         for thread in threads:
@@ -1040,8 +1082,7 @@ def test_chrome_keeps_a_public_pages_frames_off_the_private_network(
 
 @pytest.mark.browser_zendriver
 def test_a_headless_fetch_presents_as_ordinary_chrome(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    chrome_session: FetchSession,
 ) -> None:
     """Pages and servers must not see ``HeadlessChrome`` from the shared Chrome.
 
@@ -1050,24 +1091,16 @@ def test_a_headless_fetch_presents_as_ordinary_chrome(
     Reddit blocked every fetch until it was.
     """
     # Undo this module's autouse stubs: this test drives a real Chrome.
-    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
-    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
-    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
-    _launchable_chrome_or_skip()
-    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
     try:
         page = zendriver.fetch_zendriver(
             f"http://127.0.0.1:{server.server_port}/",
             allow_private_hosts=True,
-            session=session,
+            session=chrome_session,
         ).decode()
     finally:
-        session.close()
         server.shutdown()
         thread.join()
     header = re.search(r"<p id=\"header\">(.*?)</p>", page)
@@ -1088,33 +1121,24 @@ def test_a_headless_fetch_presents_as_ordinary_chrome(
 @pytest.mark.browser_zendriver
 @pytest.mark.parametrize("path", ["/missing", "/empty404"])
 def test_a_real_chrome_fetch_reports_the_page_status(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    chrome_session: FetchSession,
     path: str,
 ) -> None:
     """The status comes from Network events, which only an enabled domain sends.
 
     An empty error body also makes Chrome fail the navigation itself.
     """
-    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
-    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
-    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
-    _launchable_chrome_or_skip()
-    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
     try:
         with pytest.raises(FetchError) as error:
             zendriver.fetch_zendriver(
                 f"http://127.0.0.1:{server.server_port}{path}",
                 allow_private_hosts=True,
-                session=session,
+                session=chrome_session,
             )
     finally:
-        session.close()
         server.shutdown()
         thread.join()
     assert error.value.status == 404
@@ -1124,26 +1148,17 @@ def test_a_real_chrome_fetch_reports_the_page_status(
 
 @pytest.mark.browser_zendriver
 def test_the_browser_tool_names_an_error_page_by_its_url(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    chrome_session: FetchSession,
 ) -> None:
     """Measured live: opening an empty 404 failed on scheme ``chrome-error``."""
-    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
-    monkeypatch.setattr("zendriver.core.util.free_port", free_port)
-    monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
-    _launchable_chrome_or_skip()
-    monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUserAgent)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    session = FetchSession(profile_dir=tmp_path / "profile", headless=True)
     url = f"http://127.0.0.1:{server.server_port}/empty404"
-    pool = zendriver.get_browser_pool(session)
+    pool = zendriver.get_browser_pool(chrome_session)
     try:
-        landed = pool.run(_open_and_read_url(pool, session, url), timeout_sec=60)
+        landed = pool.run(_open_and_read_url(pool, chrome_session, url), timeout_sec=60)
     finally:
-        session.close()
         server.shutdown()
         thread.join()
     assert landed == url
