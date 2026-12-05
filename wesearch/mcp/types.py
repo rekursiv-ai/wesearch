@@ -80,6 +80,65 @@ class BrowserParamsSchema(Schema):
         default=30,
         description="Entire action deadline in seconds, including attachment and loading.",
     )
+    pattern = Field[str](
+        annotation=str,
+        default="",
+        description="For inspect/scroll: return only the lines of the page's text this regex matches, numbered, as Grep does; max_chars bounds the matches, not the page.",
+    )
+    ignore_case = Field[bool](
+        annotation=bool,
+        default=False,
+        description="With pattern: ignore case (rg -i).",
+    )
+    before = Field[int](
+        annotation=int,
+        default=0,
+        description="With pattern: lines before each match (rg -B).",
+        schema_extra={"minimum": 0},
+    )
+    after = Field[int](
+        annotation=int,
+        default=0,
+        description="With pattern: lines after each match (rg -A).",
+        schema_extra={"minimum": 0},
+    )
+    context = Field[int](
+        annotation=int,
+        default=0,
+        description="With pattern: lines around each match (rg -C).",
+        schema_extra={"minimum": 0},
+    )
+    invert = Field[bool](
+        annotation=bool,
+        default=False,
+        description="With pattern: select the lines that do not match (rg -v).",
+    )
+    word = Field[bool](
+        annotation=bool,
+        default=False,
+        description="With pattern: match whole words only (rg -w).",
+    )
+    fixed = Field[bool](
+        annotation=bool,
+        default=False,
+        description="With pattern: read it as literal text, not a regex (rg -F).",
+    )
+    only_matching = Field[bool](
+        annotation=bool,
+        default=False,
+        description="With pattern: one line per match, holding just the match (rg -o).",
+    )
+    max_count = Field[int](
+        annotation=int,
+        default=0,
+        description="With pattern: stop after this many selected lines; 0 for no cap (rg -m).",
+        schema_extra={"minimum": 0},
+    )
+    multiline = Field[bool](
+        annotation=bool,
+        default=False,
+        description="With pattern: let . match newlines and a match span lines (rg -U --multiline-dotall).",
+    )
 
 
 def browser_data(result: BrowserResult) -> dict[str, PlainTree]:

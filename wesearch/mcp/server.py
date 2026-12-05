@@ -491,6 +491,17 @@ def web_browser(
     restart: bool = False,
     max_chars: int = 20_000,
     timeout_sec: float = 30,
+    pattern: str = "",
+    ignore_case: bool = False,
+    before: int = 0,
+    after: int = 0,
+    context: int = 0,
+    invert: bool = False,
+    word: bool = False,
+    fixed: bool = False,
+    only_matching: bool = False,
+    max_count: int = 0,
+    multiline: bool = False,
     ctx: Context[FetchSession] | None = None,
 ) -> CallToolResult:
     """Interact with the existing persistent Chrome; tabs survive calls and disconnects.
@@ -513,6 +524,17 @@ def web_browser(
       restart: Permit shared Chrome restart for a mode change after user consent.
       max_chars: Maximum inspected text length.
       timeout_sec: Entire action deadline in seconds.
+      pattern: Grep the page's text for inspect/scroll; see the parameter list.
+      ignore_case: Pattern flag; see the parameter list below.
+      before: Pattern flag; see the parameter list below.
+      after: Pattern flag; see the parameter list below.
+      context: Pattern flag; see the parameter list below.
+      invert: Pattern flag; see the parameter list below.
+      word: Pattern flag; see the parameter list below.
+      fixed: Pattern flag; see the parameter list below.
+      only_matching: Pattern flag; see the parameter list below.
+      max_count: Pattern flag; see the parameter list below.
+      multiline: Pattern flag; see the parameter list below.
       ctx: The request, injected by the server; not a client argument.
 
     Returns:
@@ -531,6 +553,17 @@ def web_browser(
         restart=restart,
         max_chars=max_chars,
         timeout_sec=timeout_sec,
+        pattern=pattern,
+        ignore_case=ignore_case,
+        before=before,
+        after=after,
+        context=context,
+        invert=invert,
+        word=word,
+        fixed=fixed,
+        only_matching=only_matching,
+        max_count=max_count,
+        multiline=multiline,
         session=_session(ctx),
     )
     data = browser_data(result)
