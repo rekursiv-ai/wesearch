@@ -11,14 +11,6 @@ import pytest
 from wesearch.fetch.types import FetchSession
 
 
-class _Connection:
-    def __init__(self) -> None:
-        self.closed = 0
-
-    def close(self) -> None:
-        self.closed += 1
-
-
 class _Browsers:
     def __init__(self) -> None:
         self.shutdowns = 0
@@ -54,55 +46,24 @@ async def test_a_session_used_with_async_with_closes_off_the_running_loop() -> N
     assert session.browsers is None
 
 
-def test_close_releases_every_connection_once_and_empties_the_session() -> None:
-    first, second = _Connection(), _Connection()
+def test_close_shuts_the_browsers_once() -> None:
     browsers = _Browsers()
-    session = FetchSession(
-        curl={
-            ("egress", "first.example", None, 443): first,
-            ("egress", "second.example", None, 443): second,
-        },
-        browsers=browsers,
-    )
+    session = FetchSession(browsers=browsers)
 
     session.close()
     session.close()
 
-    assert first.closed == second.closed == browsers.shutdowns == 1
-    assert session.curl == {}
+    assert browsers.shutdowns == 1
     assert session.browsers is None
 
 
-@pytest.mark.parametrize("failure", ["first", "second", "browser", "all"])
-def test_close_attempts_every_connection_even_when_one_fails(failure: str) -> None:
-    close_first = Mock(
-        side_effect=OSError("first") if failure in {"first", "all"} else None,
-    )
-    close_second = Mock(
-        side_effect=OSError("second") if failure in {"second", "all"} else None,
-    )
-    shutdown = Mock(
-        side_effect=OSError("browser") if failure in {"browser", "all"} else None,
-    )
-    first, second = Mock(close=close_first), Mock(close=close_second)
-    browsers = Mock(shutdown=shutdown)
-    session = FetchSession(
-        curl={
-            ("egress", "first.example", None, 443): first,
-            ("egress", "second.example", None, 443): second,
-        },
-        browsers=browsers,
-    )
-    with pytest.raises(OSError, match="browser" if failure == "all" else failure):
+def test_close_forgets_browsers_that_fail_to_shut() -> None:
+    shutdown = Mock(side_effect=OSError("browser"))
+    session = FetchSession(browsers=Mock(shutdown=shutdown))
+    with pytest.raises(OSError, match="browser"):
         session.close()
-    close_first.assert_called_once_with()
-    close_second.assert_called_once_with()
-    shutdown.assert_called_once_with()
-    assert session.curl == {}
     assert session.browsers is None
     session.close()
-    close_first.assert_called_once_with()
-    close_second.assert_called_once_with()
     shutdown.assert_called_once_with()
 
 

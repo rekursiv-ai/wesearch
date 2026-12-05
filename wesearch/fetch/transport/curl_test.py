@@ -1,13 +1,21 @@
-"""Tests for curl requests, response handling, and pooled pinned connections."""
+"""Tests for curl requests, response handling, and per-request pinned connections."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from threading import Thread
-from typing import TYPE_CHECKING, cast
-from unittest.mock import Mock, patch
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Barrier, Thread
+from typing import TYPE_CHECKING, cast, override
+from unittest.mock import Mock, PropertyMock, patch
+from urllib.parse import urlparse
 
 import importlib
+import os
+import socket
+import stat
 import subprocess
 import sys
 
@@ -34,15 +42,16 @@ from wesearch.fetch import (
     RetryParams,
     fetch,
 )
-from wesearch.fetch.session import default_session
 from wesearch.fetch.transport import curl
 from wesearch.fetch.transport.curl import fetch_curl
-from wesearch.fetch.types import CurlKey, ValidatedHost
+from wesearch.fetch.types import ValidatedHost
 from wesearch.types.errors import FetchError
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterator, Mapping
+
+    from curl_cffi.requests import Response
 
     from wesearch.types.params import HttpMethod
 
@@ -90,13 +99,38 @@ def _serve(*responses: Mock | Exception) -> Generator[Mock]:
         yield request
 
 
-def _resolves(session: FetchSession) -> dict[CurlKey, object]:
-    """Return each open connection's ``RESOLVE`` pin, by connection key."""
-    pins: dict[CurlKey, object] = {}
-    for key, opened in session.curl.items():
-        assert isinstance(opened, cc_requests.Session)
-        pins[key] = cast("object", opened.curl_options.get(CurlOpt.RESOLVE))
-    return pins
+@contextmanager
+def _pins() -> Generator[list[object]]:
+    """Record the ``RESOLVE`` pin of each curl Session ``fetch_curl`` opens."""
+    pins: list[object] = []
+    recorded = partial(_pinned, pins=pins, opened=curl._opened)
+    with patch.object(curl, "_opened", side_effect=recorded):
+        yield pins
+
+
+def _pinned(
+    url: str,
+    *,
+    allow_private_hosts: bool,
+    pins: list[object],
+    opened: Callable[..., cc_requests.Session[Response]],
+) -> cc_requests.Session[Response]:
+    """Open a Session as ``opened`` does; append its pin to ``pins``."""
+    connection = opened(url, allow_private_hosts=allow_private_hosts)
+    pins.append(cast("object", connection.curl_options.get(CurlOpt.RESOLVE)))
+    return connection
+
+
+def _read(events: list[str]) -> bytes:
+    """Note in ``events`` that the body was read; return it."""
+    events.append("read")
+    return b"ok"
+
+
+def _closed(events: list[str], connection: object) -> None:
+    """Note in ``events`` that ``connection`` was closed."""
+    del connection
+    events.append("close")
 
 
 def _curl(
@@ -326,37 +360,37 @@ class TestFetchCurl:
             )
         assert seen == [{"x-test": "yes"}]
 
-    def test_without_a_session_it_keeps_the_connection_on_the_default(self) -> None:
-        with _serve(_response(), _response()):
-            fetch_curl("https://example.com/")
-            fetch_curl("https://example.com/")
-        assert list(default_session().curl) == [
-            (
-                "",
-                "example.com",
-                ValidatedHost(host="example.com", ip="93.184.216.34"),
-                443,
+    def test_the_body_is_read_before_its_connection_closes(
+        self,
+        session: FetchSession,
+    ) -> None:
+        events: list[str] = []
+        response = _response()
+        type(response).content = PropertyMock(side_effect=partial(_read, events))
+        with (
+            _serve(response) as request,
+            patch.object(
+                cc_requests.Session,
+                "close",
+                autospec=True,
+                side_effect=partial(_closed, events),
             ),
-        ]
+        ):
+            assert fetch_curl("https://example.com/", session=session) == b"ok"
+        assert events == ["read", "close"]
+        assert "stream" not in request.call_args.kwargs
 
 
 class TestConnections:
-    """One pinned curl_cffi Session per egress, host, pin, and port."""
+    """One pinned curl_cffi Session per request hop, closed when the hop ends."""
 
     def test_a_public_only_request_pins_the_ip_it_validated(
         self,
         session: FetchSession,
     ) -> None:
-        with _serve(_response()):
+        with _pins() as pins, _serve(_response()):
             fetch_curl("https://example.com/x", session=session)
-        assert _resolves(session) == {
-            (
-                _EGRESS,
-                "example.com",
-                ValidatedHost(host="example.com", ip="93.184.216.34"),
-                443,
-            ): ["example.com:443:93.184.216.34"],
-        }
+        assert pins == [["example.com:443:93.184.216.34"]]
 
     @pytest.mark.parametrize(
         ("url", "resolve"),
@@ -377,9 +411,9 @@ class TestConnections:
         back to its own resolution and the connection is unpinned, with nothing
         reporting that the guard lapsed.
         """
-        with _serve(_response()):
+        with _pins() as pins, _serve(_response()):
             fetch_curl(url, session=session)
-        assert list(_resolves(session).values()) == [[resolve]]
+        assert pins == [[resolve]]
 
     def test_an_ipv6_pin_is_bracketed(self, session: FetchSession) -> None:
         # `curl` mis-parses an unbracketed IPv6: its colons collide with host:port.
@@ -389,106 +423,214 @@ class TestConnections:
                 "pinned_host",
                 return_value=ValidatedHost(host="v6.example", ip="2606:4700:20::1"),
             ),
+            _pins() as pins,
             _serve(_response()),
         ):
             fetch_curl("https://v6.example/", session=session)
-        assert list(_resolves(session).values()) == [
-            ["v6.example:443:[2606:4700:20::1]"],
-        ]
+        assert pins == [["v6.example:443:[2606:4700:20::1]"]]
 
     def test_an_ipv6_literal_host_is_bracketed(self, session: FetchSession) -> None:
         """Measured: curl refused ``2606:4700:4700::1111:443:[...]`` with error 49."""
-        with _serve(_response()):
+        with _pins() as pins, _serve(_response()):
             fetch_curl("https://[2606:4700:4700::1111]/", session=session)
-        assert list(_resolves(session).values()) == [
-            ["[2606:4700:4700::1111]:443:[2606:4700:4700::1111]"],
-        ]
+        assert pins == [["[2606:4700:4700::1111]:443:[2606:4700:4700::1111]"]]
 
     def test_allowing_private_hosts_skips_the_pin(self, session: FetchSession) -> None:
-        with _serve(_response()):
+        with _pins() as pins, _serve(_response()):
             fetch_curl(
                 "http://127.0.0.1:8080/",
                 allow_private_hosts=True,
                 session=session,
             )
-        assert _resolves(session) == {(_EGRESS, "127.0.0.1", None, 8080): None}
+        assert pins == [None]
 
     def test_private_hosts_are_refused_by_default(self, session: FetchSession) -> None:
-        with _serve() as request, pytest.raises(ValueError, match="non-public"):
+        with (
+            _pins() as pins,
+            _serve() as request,
+            pytest.raises(ValueError, match="non-public"),
+        ):
             fetch_curl("http://127.0.0.1/", session=session)
         request.assert_not_called()
-        assert session.curl == {}
+        assert pins == []
 
     def test_a_cross_host_redirect_opens_a_second_pinned_connection(
         self,
         session: FetchSession,
     ) -> None:
-        with _serve(
-            _response(302, b"", [("Location", "https://other.com/final")]),
-            _response(content=b"done"),
+        with (
+            _pins() as pins,
+            _serve(
+                _response(302, b"", [("Location", "https://other.com/final")]),
+                _response(content=b"done"),
+            ),
         ):
             assert fetch_curl("https://example.com/start", session=session) == b"done"
-        assert list(_resolves(session).values()) == [
+        assert pins == [
             ["example.com:443:93.184.216.34"],
             ["other.com:443:93.184.216.34"],
         ]
 
-    def test_a_same_origin_redirect_reuses_the_connection(
+    def test_a_same_origin_redirect_opens_a_pinned_connection_of_its_own(
         self,
         session: FetchSession,
     ) -> None:
-        with _serve(_response(302, b"", [("Location", "/next")]), _response()):
-            fetch_curl("https://example.com/start", session=session)
-        assert len(session.curl) == 1
-
-    def test_every_key_component_separates_connections(
-        self,
-        session: FetchSession,
-    ) -> None:
-        def connect(url: str) -> object:
-            return curl._connection(session, url, allow_private_hosts=False)
-
-        first = connect("https://a.example.com:8443/")
-        assert connect("https://a.example.com:8443/other") is first
-        assert connect("https://b.example.com:8443/") is not first
-        assert connect("https://a.example.com/") is not first
-        session.egress = "198.51.100.2"
-        assert connect("https://a.example.com:8443/") is not first
-        assert len(session.curl) == 4
-
-    def test_opening_a_connection_holds_the_session_lock(
-        self,
-        session: FetchSession,
-    ) -> None:
-        opened: list[object] = []
-        worker = Thread(
-            target=lambda: opened.append(
-                curl._connection(
-                    session,
-                    "https://a.example/",
-                    allow_private_hosts=False,
-                ),
-            ),
-        )
-        with session.lock:
-            worker.start()
-            worker.join(timeout=0.05)
-            assert worker.is_alive()
-            assert opened == []
-        worker.join()
-        assert opened == list(session.curl.values())
-
-    def test_close_closes_every_connection(self, session: FetchSession) -> None:
-        with _serve(
-            _response(302, b"", [("Location", "https://other.com/")]),
-            _response(),
+        with (
+            _pins() as pins,
+            _serve(_response(302, b"", [("Location", "/next")]), _response()),
         ):
-            fetch_curl("https://example.com/", session=session)
-        opened = list(session.curl.values())
-        with patch.object(cc_requests.Session, "close", autospec=True) as close:
-            session.close()
-        assert [call.args[0] for call in close.call_args_list] == opened
-        assert session.curl == {}
+            fetch_curl("https://example.com/start", session=session)
+        assert pins == [["example.com:443:93.184.216.34"]] * 2
+
+    @pytest.mark.usefixtures("curl_warm")
+    @pytest.mark.parametrize(
+        ("path", "outcome"),
+        [("/ok", b"ok"), ("/fail", 500), ("/hop", b"ok"), ("", 0)],
+        ids=["ok", "http_error", "redirected", "refused"],
+    )
+    def test_a_fetch_leaves_no_pipe_or_socket_open_while_the_session_lives(
+        self,
+        session: FetchSession,
+        path: str,
+        outcome: bytes | int,
+    ) -> None:
+        """Each hop's curl handle closes as the hop ends, on whichever thread.
+
+        A handle holds two pipes and a socket. Kept per thread and host for the
+        session's life, they ran a long-lived agent out of macOS's 256 descriptors.
+        """
+        before = _pipes_and_sockets()
+        start = Barrier(4, timeout=5)
+        with (
+            patch.object(curl, "pinned_host", side_effect=_loopback_pin),
+            ThreadPoolExecutor(4) as pool,
+        ):
+            with _serving() as server:
+                port = server.server_address[1] if path else _closed_port()
+                url = f"http://{{host}}.test:{port}{path}"
+                answers = [
+                    pool.submit(_fetch_each_host, url, start=start, session=session)
+                    for _ in range(4)
+                ]
+                answered = [answer.result() for answer in answers]
+            # Counted while the pool's threads and the session live, as a server's do.
+            left = _pipes_and_sockets() - before
+        assert answered == [[outcome] * 6] * 4
+        assert left == set()
+
+
+@pytest.fixture(name="curl_warm", scope="module")
+def curl_warm_fixture() -> None:
+    """Send one request, so the socket the first request opens for good is not counted.
+
+    Measured on macOS: a Unix socket that outlives every Session.
+    """
+    with (
+        _serving() as server,
+        FetchSession() as session,
+        patch.object(curl, "pinned_host", side_effect=_loopback_pin),
+    ):
+        fetch_curl(f"http://warm.test:{server.server_address[1]}/ok", session=session)
+
+
+class _Server(ThreadingHTTPServer):
+    """A loopback server that joins every connection's thread when closed."""
+
+    # ``ThreadingHTTPServer`` makes them daemons, which ``server_close`` does not
+    # join, so a connection's socket could outlive the count of what is left open.
+    daemon_threads = False
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _Answer)
+
+
+class _Answer(BaseHTTPRequestHandler):
+    """Answers ``/fail`` with 500, ``/hop`` with a redirect to ``/ok``, others 200.
+
+    Kept alive, as real servers keep it, so a handle left open holds its socket;
+    one left idle past ``timeout`` is hung up on, so the server still stops.
+    """
+
+    protocol_version = "HTTP/1.1"
+    timeout = 0.02
+
+    def do_GET(self) -> None:
+        if self.path == "/hop":
+            self.send_response(302)
+            self.send_header("Location", "/ok")
+        else:
+            self.send_response(500 if self.path == "/fail" else 200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+
+@contextmanager
+def _serving() -> Generator[_Server]:
+    """Serve on loopback; on exit, stop once every connection has ended."""
+    server = _Server()
+    thread = Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        # Joins each connection's thread, which ends once its client hangs up.
+        server.server_close()
+
+
+# Four threads over six hosts, each host fetched from each thread.
+def _fetch_each_host(
+    url: str,
+    *,
+    start: Barrier,
+    session: FetchSession,
+) -> list[bytes | int]:
+    """Fetch ``url`` for hosts a to f; return each body or error status."""
+    start.wait()
+    answers: list[bytes | int] = []
+    for host in "abcdef":
+        try:
+            answers.append(fetch_curl(url.format(host=host), session=session))
+        except FetchError as error:
+            answers.append(error.status)
+    return answers
+
+
+def _loopback_pin(url: str, *, allow_private_hosts: bool) -> ValidatedHost:
+    """Pin ``url``'s host to loopback, as a validated public address would be."""
+    del allow_private_hosts
+    return ValidatedHost(host=urlparse(url).hostname or "", ip="127.0.0.1")
+
+
+def _closed_port() -> int:
+    """Return a loopback port nothing listens on."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return cast(tuple[str, int], probe.getsockname())[1]
+
+
+def _pipes_and_sockets() -> set[tuple[int, int, int]]:
+    """Return this process's open pipes and sockets as ``(fd, device, inode)``."""
+    held: set[tuple[int, int, int]] = set()
+    for entry in Path("/dev/fd").iterdir():
+        fd = int(entry.name)
+        try:
+            info = os.fstat(fd)
+        except OSError:  # The listing's own descriptor, closed once it is read.
+            continue
+        if stat.S_ISFIFO(info.st_mode) or stat.S_ISSOCK(info.st_mode):
+            held.add((fd, info.st_dev, info.st_ino))
+    return held
 
 
 class TestThroughFetch:

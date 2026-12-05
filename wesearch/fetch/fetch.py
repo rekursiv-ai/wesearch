@@ -165,9 +165,8 @@ def egress_ip(
 ) -> str:
     """Return this host's public IP, or ``""`` when none resolves.
 
-    The IPv4 answer is kept on ``session``. When it changes, every curl
-    connection opened on another address, or before it was known, closes. When no echo
-    answers, the next probe waits ``retry_after_sec`` unless ``refresh``.
+    The IPv4 answer is kept on ``session``. When no echo answers, the next probe
+    waits ``retry_after_sec`` unless ``refresh``.
 
     Args:
       session: Holds the last IPv4 answer.
@@ -209,10 +208,6 @@ def egress_ip(
         if not ipv6 and ip != session.egress:
             with session.lock:
                 session.egress = ip
-                stale = [k for k in session.curl if k[0] != ip]
-                closing = [session.curl.pop(k) for k in stale]
-            for connection in closing:
-                connection.close()
         return ip
     if not ipv6:
         session.egress_retry_at = time.monotonic() + retry_after_sec
