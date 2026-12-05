@@ -175,13 +175,16 @@ class TestPrivateHostEnforcement:
         session: FetchSession,
         transport: Transport,
     ) -> None:
-        with pytest.raises(ValueError, match="non-public"):
+        with (
+            patch.object(cc_requests.Session, "request") as request,
+            pytest.raises(ValueError, match="non-public"),
+        ):
             fetch(
                 "http://127.0.0.1:1/",
                 request=RequestParams(policy=PolicyParams(transport=transport)),
                 session=session,
             )
-        assert session.curl == {}
+        request.assert_not_called()
         assert session.browsers is None
 
     def test_allowing_private_hosts_permits_loopback(
@@ -277,9 +280,9 @@ def test_a_pinned_ipv6_literal_reaches_the_server_by_its_bracketed_host(
 class TestOneTransportContract:
     """One curl implementation, and one signature every transport shares.
 
-    The pinned fork diverged twice from the pooled path -- headers, then cookies
+    The pinned fork diverged twice from the unpinned path -- headers, then cookies
     -- because a security option selected an implementation rather than setting
-    an option. ``Session(curl_options={CurlOpt.RESOLVE: ...})`` pins the pooled
+    an option. ``Session(curl_options={CurlOpt.RESOLVE: ...})`` pins the one
     Session, so the fork has no reason to exist.
     """
 
@@ -299,7 +302,7 @@ class TestOneTransportContract:
         transport: Callable[..., bytes],
     ) -> None:
         # The dispatcher picks any backend by name, so a divergence here is what
-        # let the pinned path quietly stop accepting a pooled session.
+        # let the pinned path quietly stop accepting a session.
         protocol = inspect.signature(Fetch.__call__)
         expected = protocol.replace(
             parameters=[p for p in protocol.parameters.values() if p.name != "self"],
@@ -307,35 +310,37 @@ class TestOneTransportContract:
         assert inspect.signature(transport) == expected
 
 
-class TestCurlConnectionReuse:
-    """A session reuses one pinned curl connection per key, and it holds no jar.
+class TestCurlConnectionPerRequest:
+    """Each request opens its own pinned curl connection, with no jar, and closes it.
 
-    The key is ``(egress, host, pin, port)``. A connection opened per request
-    re-handshakes TLS every time, which no browser does; a connection that kept
-    its own cookie jar would resend a burned identity's cookies after the
-    profile was discarded.
+    The handshake per request is deliberate: a cache of connections was reused by
+    3% of requests over 20 hosts (measured) while it held two pipes and a socket
+    per thread and host. A connection that kept its own cookie jar would resend a
+    burned identity's cookies after the profile was discarded.
     """
 
-    def test_fetches_to_one_host_share_one_connection(
+    def test_each_fetch_opens_and_closes_its_own_connection(
         self,
         session: FetchSession,
     ) -> None:
-        with patch.object(
-            cc_requests.Session,
-            "request",
-            Mock(side_effect=[_response(), _response()]),
-        ) as request:
+        with (
+            patch.object(
+                cc_requests.Session,
+                "request",
+                Mock(side_effect=[_response(), _response()]),
+            ) as request,
+            patch.object(cc_requests.Session, "close", autospec=True) as close,
+        ):
             fetch("https://example.com/a", request=_curl(), session=session)
-            opened = list(session.curl.values())
             fetch("https://example.com/b", request=_curl(), session=session)
-        assert len(opened) == 1
-        assert list(session.curl.values()) == opened
+        first, second = (cast(object, call.args[0]) for call in close.call_args_list)
+        assert first is not second
         assert [c.kwargs["discard_cookies"] for c in request.call_args_list] == [
             True,
             True,
         ]
 
-    def test_a_burned_identity_sends_no_cookie_on_the_reused_connection(
+    def test_a_burned_identity_sends_no_cookie_on_the_next_connection(
         self,
         session: FetchSession,
     ) -> None:
@@ -349,7 +354,6 @@ class TestCurlConnectionReuse:
             patch("wesearch.fetch.fetch.egress_ip", _known_egress),
         ):
             assert fetch("https://example.com/", session=session) == b"ok"
-        assert len(session.curl) == 1
         cookies = [
             cast(dict[str, str | None], c.kwargs["headers"]).get("Cookie")
             for c in request.call_args_list

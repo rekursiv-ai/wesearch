@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
@@ -24,7 +25,6 @@ from wesearch.fetch.common import (
     origin,
     pinned_host,
 )
-from wesearch.fetch.session import default_session
 from wesearch.types.errors import FetchError
 from wesearch.types.params import ignore, no_cookies
 
@@ -88,7 +88,7 @@ def fetch_curl(
       on_response: Called with ``(status, headers, url)`` for every response.
       allow_private_hosts: Allow loopback, private, and link-local addresses;
         leave ``False`` for any URL you did not write.
-      session: Connections to reuse; ``None`` uses the process's shared session.
+      session: Unused: each request opens its own connection and closes it.
       cookies_for_host: Returns the cookies to send a host a redirect moves to;
         the caller's ``Cookie`` stays with the first origin.
 
@@ -99,7 +99,7 @@ def fetch_curl(
       FetchError: On a status of 400 or more, or a failed connection (status 0).
 
     """
-    session = default_session() if session is None else session
+    del session
     pending = PendingRequest(
         url=url,
         method=method,
@@ -117,20 +117,20 @@ def fetch_curl(
     while True:
         requested = pending.url
         try:
-            response = _connection(
-                session,
-                requested,
-                allow_private_hosts=allow_private_hosts,
-            ).request(  # pyright: ignore[reportUnknownMemberType] -- curl_cffi's request kwargs have no complete stubs.
-                cast("HttpMethod", pending.method),
-                requested,
-                headers={**pending.headers, **removed},
-                data=pending.body or None,
-                impersonate="chrome",
-                timeout=(connect_timeout_sec, timeout_sec),
-                allow_redirects=False,
-                discard_cookies=True,
-            )
+            with closing(
+                _opened(requested, allow_private_hosts=allow_private_hosts),
+            ) as connection:
+                response = connection.request(  # pyright: ignore[reportUnknownMemberType] -- curl_cffi's request kwargs have no complete stubs.
+                    cast("HttpMethod", pending.method),
+                    requested,
+                    headers={**pending.headers, **removed},
+                    data=pending.body or None,
+                    impersonate="chrome",
+                    timeout=(connect_timeout_sec, timeout_sec),
+                    allow_redirects=False,
+                    discard_cookies=True,
+                )
+                content = response.content or b""
         except curl_cffi.CurlError as error:
             raise FetchError(requested, 0, {}, str(error).encode()) from error
         status = int(response.status_code)  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
@@ -144,7 +144,6 @@ def fetch_curl(
         ]
         if set_cookies:
             received["set-cookie"] = "\n".join(set_cookies)
-        content = response.content or b""
         if pending.follow(
             status,
             received,
@@ -191,36 +190,22 @@ def _chrome_headers(url: str, method: str) -> dict[str, str]:
     )
 
 
-def _connection(
-    session: FetchSession,
-    url: str,
-    *,
-    allow_private_hosts: bool,
-) -> cc_requests.Session[Response]:
-    """Return the session's curl connection for ``url``'s host, opening it once."""
+def _opened(url: str, *, allow_private_hosts: bool) -> cc_requests.Session[Response]:
+    """Open a curl Session for one request, pinned so curl cannot re-resolve the host."""
     parsed = urlparse(url)
     pin = pinned_host(url, allow_private_hosts=allow_private_hosts)
     port = parsed.port or DEFAULT_PORTS[parsed.scheme]
-    key = (session.egress, parsed.hostname or "", pin, port)
-    with session.lock:
-        connection = session.curl.get(key)
-        if isinstance(connection, curl_cffi.requests.Session):
-            return cast("cc_requests.Session[Response]", connection)
-        # Pinned per connection, so curl cannot re-resolve the host to a private
-        # address. Session-level ``curl_options``: a handle-level pin misses
-        # curl_cffi's per-thread handles (measured: DNS fails).
-        opened = cast(
-            "cc_requests.Session[Response]",
-            curl_cffi.requests.Session(
-                impersonate="chrome",
-                curl_options={
-                    curl_cffi.CurlOpt.RESOLVE: [
-                        f"{bracket_ipv6(pin.host)}:{port}:{bracket_ipv6(pin.ip)}",
-                    ],
-                }
-                if pin is not None
-                else {},
-            ),
-        )
-        session.curl[key] = opened
-        return opened
+    return curl_cffi.requests.Session(
+        impersonate="chrome",
+        # One handle in all, which ``close`` frees from any thread; the thread-local
+        # default keeps one more per other thread that used it, which ``close`` misses.
+        use_thread_local_curl=False,
+        # Session-level: ``request`` takes no ``curl_options`` of its own.
+        curl_options={
+            curl_cffi.CurlOpt.RESOLVE: [
+                f"{bracket_ipv6(pin.host)}:{port}:{bracket_ipv6(pin.ip)}",
+            ],
+        }
+        if pin is not None
+        else {},
+    )

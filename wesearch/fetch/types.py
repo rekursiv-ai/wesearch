@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, Self, TypeAlias
+from typing import TYPE_CHECKING, Protocol, Self
 
 import asyncio
 import threading
@@ -23,25 +22,7 @@ if TYPE_CHECKING:
     from wesearch.types.params import HttpMethod
 
 
-__all__ = [
-    "Closable",
-    "CurlKey",
-    "Fetch",
-    "FetchSession",
-    "Shutdownable",
-    "ValidatedHost",
-]
-
-
-# (egress IP, hostname, pinned host, port).
-CurlKey: TypeAlias = tuple[str, str, "ValidatedHost | None", int]  # noqa: UP040 -- The forward reference keeps the alias resolvable at runtime.
-
-
-class Closable(Protocol):
-    """A connection :meth:`FetchSession.close` closes."""
-
-    def close(self) -> None:
-        """Close the connection."""
+__all__ = ["Fetch", "FetchSession", "Shutdownable", "ValidatedHost"]
 
 
 class Shutdownable(Protocol):
@@ -63,8 +44,7 @@ class ValidatedHost:
 class FetchSession:
     """Connections, cookies, and the egress IP that fetches share.
 
-    Pass one session to every fetch that should reuse connections and the
-    browser; a fetch given none uses the process's shared one (see
+    Pass one session to every fetch that should share cookies and the browser; a fetch given none uses the process's shared one (see
     :func:`wesearch.fetch.session.default_session`). Thread-safe. Close a
     session you made when done: ``with`` or, under a running event loop,
     ``async with``, which closes it on a worker thread so the loop runs on.
@@ -81,10 +61,9 @@ class FetchSession:
       egress: This host's public IP once probed; ``""`` before.
       egress_retry_at: Monotonic time before which a failed probe is not
         repeated; ``0.0`` when none failed.
-      curl: Open curl_cffi Sessions, one per egress, site, pinned IP, and port.
       browsers: Connections to Chrome, opened by the first browser fetch.
       tokens: Bearer tokens by service, with their monotonic expiry.
-      lock: Guards ``egress``, ``curl``, ``browsers``, and ``tokens``.
+      lock: Guards ``egress``, ``browsers``, and ``tokens``.
       gate: Paces each site and locks one that blocked this IP, for every
         caller on the host that shares its state.
 
@@ -100,22 +79,16 @@ class FetchSession:
     headless: bool = True
     egress: str = ""
     egress_retry_at: float = 0.0
-    curl: dict[CurlKey, Closable] = field(default_factory=dict)
     browsers: Shutdownable | None = None
     tokens: dict[str, tuple[str, float]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def close(self) -> None:
-        """Close every connection; a Chrome stays up for other processes."""
+        """Close the browsers; a Chrome stays up for other processes."""
         with self.lock:
-            sessions = list(self.curl.values())
-            self.curl.clear()
             browsers, self.browsers = self.browsers, None
-        with ExitStack() as cleanup:
-            if browsers is not None:
-                cleanup.callback(browsers.shutdown)
-            for curl_session in reversed(sessions):
-                cleanup.callback(curl_session.close)
+        if browsers is not None:
+            browsers.shutdown()
 
     def __enter__(self) -> Self:
         return self

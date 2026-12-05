@@ -41,7 +41,6 @@ from wesearch.types.errors import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from wesearch.fetch.types import Closable, CurlKey
     from wesearch.types.params import Transport
 
 
@@ -368,24 +367,14 @@ class TestEgressIp:
         assert empty.egress == ""
         assert empty.egress_retry_at == 0.0
 
-    def test_egress_roll_closes_only_stale_curl_connections(self) -> None:
-        early, old, current, browsers = (_Counted(), _Counted(), _Counted(), _Counted())
-        curl: dict[CurlKey, Closable] = {
-            ("", "a.example", None, 443): early,
-            ("203.0.113.9", "a.example", None, 443): old,
-            ("203.0.113.10", "a.example", None, 443): current,
-        }
-        session = FetchSession(egress="203.0.113.9", browsers=browsers, curl=curl)
+    def test_egress_roll_keeps_the_browsers(self) -> None:
+        browsers = _Counted()
+        session = FetchSession(egress="203.0.113.9", browsers=browsers)
         with patch("wesearch.fetch.fetch.fetch", return_value=b"203.0.113.10"):
             assert egress_ip(session, refresh=True) == "203.0.113.10"
             assert egress_ip(session, refresh=True) == "203.0.113.10"
-        assert (early.closes, old.closes, current.closes, browsers.shutdowns) == (
-            1,
-            1,
-            0,
-            0,
-        )
-        assert list(session.curl) == [("203.0.113.10", "a.example", None, 443)]
+        assert browsers.shutdowns == 0
+        assert session.browsers is browsers
         assert session.egress == "203.0.113.10"
 
 
@@ -1195,14 +1184,10 @@ def _on(
 
 
 class _Counted:
-    """A connection and a browser pool that count their closes."""
+    """A browser pool that counts its shutdowns."""
 
     def __init__(self) -> None:
-        self.closes = 0
         self.shutdowns = 0
-
-    def close(self) -> None:
-        self.closes += 1
 
     def shutdown(self) -> None:
         self.shutdowns += 1
