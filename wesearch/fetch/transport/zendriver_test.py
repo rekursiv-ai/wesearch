@@ -1419,7 +1419,8 @@ async def test_load_waits_for_a_script_to_fill_a_shell(
 def _poll_clock(monkeypatch: pytest.MonkeyPatch) -> tuple[list[float], list[float]]:
     """Advance polling time while retaining real event-loop scheduling."""
     loop = asyncio.get_running_loop()
-    clock = [loop.time()]
+    # Zero, not the host's uptime: budgets of halves and quarters then add exactly.
+    clock = [0.0]
     sleeps: list[float] = []
     real_sleep = asyncio.sleep
 
@@ -1842,6 +1843,9 @@ async def test_load_uses_one_overall_timeout(monkeypatch: pytest.MonkeyPatch) ->
     browser = _FakeBrowser(
         documents=["<html><title>Just a moment...</title></html>", "<html>ok</html>"],
     )
+    # The host's clock is its uptime. From one just below 256, a 2.5s budget
+    # crosses it, and the sum rounds: 2.4999999999999716 failed CI (2026-12-03).
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 254.0 + 2.0**-45)
     clock, _ = _poll_clock(monkeypatch)
     budgets: list[float | None] = []
     real_wait_for = asyncio.wait_for
