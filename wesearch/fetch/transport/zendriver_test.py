@@ -96,8 +96,6 @@ def _no_systemd(argv: Sequence[str]) -> tuple[int, str]:
     return 127, ""
 
 
-# A fake profile dir; the browser is mocked in every test, so it is never
-# touched on disk.
 _PROFILE = Path("test-profile")
 
 # Captured at import, before the package's ``offline_dns`` fixture answers every
@@ -152,7 +150,6 @@ def _main_frame_navigated(url: str = "https://walled.example/") -> page.FrameNav
     return page.FrameNavigated(frame=frame, type_=page.NavigationType.NAVIGATION)
 
 
-# The tab's target id; ``_load`` records only page responses for this frame.
 _TAB_ID = "tab-1"
 
 
@@ -275,7 +272,6 @@ class _FakeTab:
         self.target_id = _TAB_ID
         self.closed = False
         self.navigations: list[str] = []
-        # Chrome's ``errorText`` for a navigation that failed, e.g. DNS.
         self.navigation_error: str | None = None
         self.commands: list[object] = []
         self.handlers: list[Callable[[object], object]] = []
@@ -292,13 +288,9 @@ class _FakeTab:
         self.wire_commands: list[dict[str, object]] = []
         self.content_reads = 0
         self._index = 0
-        # True between a navigation and its ready-state wait -- the window in
-        # which the new document exists but has not parsed.
         self._is_parsing = False
         self._page_attached = True
         self._paused: dict[str, fetch.RequestPaused] = {}
-        # What Chrome reports for the tab: its browser's user agent, and the
-        # tab's visibility as an isolated world reads it.
         self.user_agent = "Mozilla/5.0 (X11; Linux x86_64) Chrome/158.0.0.0"
         self.visibility = "hidden"
 
@@ -369,8 +361,6 @@ class _FakeTab:
         # unstubbed, so their wire dict arrives as ``dict[Unknown, Unknown]``
         # and every read off it is partially unknown.
         payload = from_plain(cast(object, raw), dict[str, object])
-        # Kept: a generator is single-use, so a test that re-reads ``commands``
-        # would find every one exhausted by this very inspection.
         self.wire_commands.append(payload)
         params = from_plain(
             payload.get("params"),
@@ -389,7 +379,6 @@ class _FakeTab:
             )
         if method == "Page.navigate":
             await self.navigate(from_plain(params["url"], str))
-            # A page document the guard refused fails its navigation.
             error_text = self.navigation_error or (
                 None if self._page_attached else "net::ERR_ACCESS_DENIED"
             )
@@ -409,7 +398,6 @@ class _FakeTab:
             ):
                 self._page_attached = False
                 asyncio.get_running_loop().call_later(0.01, self._commit_error_page)
-            # Chrome's reply: frame, loader, error text, download.
             return ("main", "loader", error_text, None)
         if method == "Page.getNavigationHistory":
             return 0, [
@@ -490,7 +478,7 @@ class _FakeTab:
         timeout: int = 10,  # noqa: ASYNC109 -- mirrors zendriver's Tab API.
     ) -> bool:
         del until, timeout
-        self._is_parsing = False  # Parsing finished; the full document is up.
+        self._is_parsing = False
         return True
 
     async def get_content(self) -> str:
@@ -588,7 +576,6 @@ class _FakeBrowser:
         self.gets: list[str] = []
         self.stop_calls: int = 0
         self.last_tab: _FakeTab | None = None
-        # The tabs the connection knows, as ``Browser.tabs`` lists them.
         self.tabs: list[_FakeTab] = []
 
     async def get(self, url: str, new_tab: bool = False) -> _FakeTab:
@@ -701,9 +688,6 @@ def _load_page(
         ),
         loop_factory=loop_factory,
     )
-
-
-# -- fetch_zendriver: the Fetch contract -------------------------------------
 
 
 def _send(
@@ -1208,9 +1192,6 @@ def test_fetch_zendriver_defaults_are_the_fetch_contract() -> None:
     assert cast(object, parameters["session"].default) is None
 
 
-# -- _load: status, cookies, body --------------------------------------------
-
-
 @pytest.mark.parametrize("status", [400, 403, 500])
 def test_load_raises_on_a_page_status_of_400_or_more(status: int) -> None:
     """Chrome renders an error page; the transport must report its status.
@@ -1251,7 +1232,6 @@ def test_load_reports_every_page_response_and_the_landed_cookies_last() -> None:
         responses=[
             _document_response("https://a.example/", 302, {"Location": "/x"}),
             _document_response("https://b.example/landing", 200, {"X-Y": "z"}),
-            # Subresources and other frames are not pages.
             _document_response(
                 "https://cdn.example/a.js",
                 200,
@@ -1636,6 +1616,54 @@ def test_load_opens_the_agent_tab_before_the_requested_url() -> None:
     assert browser.last_tab.navigations == [url]
 
 
+class _WindowlessBrowser:
+    """A headed Chrome left running with every window closed."""
+
+    def __init__(
+        self,
+        message: str = "Failed to open new tab - no browser is open",
+    ) -> None:
+        self.message = message
+        self.opened: list[tuple[str, bool, bool]] = []
+
+    async def get(
+        self,
+        url: str,
+        new_tab: bool = False,
+        new_window: bool = False,
+    ) -> _FakeTab:
+        self.opened.append((url, new_tab, new_window))
+        if new_tab:
+            raise _cdp_error(
+                "Target.createTarget",
+                params={"url": url, "newWindow": False},
+                message=self.message,
+            )
+        return _FakeTab(content="", href=url)
+
+
+@pytest.mark.asyncio
+async def test_a_chrome_with_no_window_open_gets_a_new_window() -> None:
+    """Measured: ``webrowser`` failed "Failed to open new tab - no browser is open".
+
+    A new tab needs a window to open in; a new window does not.
+    """
+    browser = _WindowlessBrowser()
+    await zendriver.open_agent_tab(cast(Browser, browser))
+    assert browser.opened == [
+        ("about:blank#wesearch-agent", True, False),
+        ("about:blank#wesearch-agent", False, True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_any_other_refusal_to_open_a_tab_is_raised() -> None:
+    browser = _WindowlessBrowser(message="Target closed")
+    with pytest.raises(ProtocolException, match="Target closed"):
+        await zendriver.open_agent_tab(cast(Browser, browser))
+    assert len(browser.opened) == 1
+
+
 def test_load_settles_on_half_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """A page still walled at half the budget returns its wall, not a timeout."""
     budgets: list[float] = []
@@ -1856,7 +1884,6 @@ def test_load_waits_for_the_new_document_to_parse() -> None:
 
 
 def test_load_returns_promptly_when_no_challenge() -> None:
-    # A plain document is harvested on the FIRST read, with no re-poll.
     browser = _FakeBrowser(content="<html><title>Plain</title>ok</html>")
     assert _load_page(browser, timeout_sec=30.0) == (
         b"<html><title>Plain</title>ok</html>"
@@ -1866,7 +1893,6 @@ def test_load_returns_promptly_when_no_challenge() -> None:
 
 
 def test_load_gives_up_on_an_unclearable_challenge() -> None:
-    # A challenge that never clears must return what Chrome rendered, never hang.
     walled = "<html><title>Just a moment...</title></html>"
     browser = _FakeBrowser(content=walled)
     loaded = _load_page(
@@ -1883,9 +1909,6 @@ def test_load_gives_up_on_an_unclearable_challenge() -> None:
 def test_load_allows_embedded_captcha_on_rendered_page() -> None:
     body = '<html><div class="g-recaptcha"></div></html>'
     assert _load_page(_FakeBrowser(content=body)) == body.encode()
-
-
-# -- _load page guard: redirect hops, pinning, credentials -------------------
 
 
 def _paused_patterns(tab: _FakeTab) -> list[dict[str, str]]:
@@ -2975,7 +2998,6 @@ async def test_a_tab_a_person_can_see_is_left_running(
     tab = _FakeTab(content="ok", href="")
     tab.user_agent = user_agent
     tab.visibility = visibility
-    # Recorded live before, so a freeze must also forget it.
     live_tabs = {_TAB_ID, "other"}
     async with zendriver.guard_requests(
         cast(Tab, tab),
@@ -2990,6 +3012,21 @@ async def test_a_tab_a_person_can_see_is_left_running(
     ]
     assert (frozen in sent) is not left_live
     assert live_tabs == ({_TAB_ID, "other"} if left_live else {"other"})
+
+
+@pytest.mark.asyncio
+async def test_a_page_request_that_is_no_redirect_records_no_response() -> None:
+    tab = _FakeTab(content="ok", href="")
+    sent = replace(
+        _redirect_sent("https://a.example/", origin_url="", status=0),
+        redirect_response=None,
+    )
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        await guard.on_document(sent)
+    assert guard.responses == []
 
 
 @pytest.mark.asyncio
@@ -3452,9 +3489,6 @@ def test_wire_url_removes_fragment_and_supplies_root_path() -> None:
     assert zendriver._wire_url("https://example.com/a#frag") == "https://example.com/a"
 
 
-# -- _load settle loop --------------------------------------------------------
-
-
 class _ScriptedTab(_FakeTab):
     """A :class:`_FakeTab` whose content, handlers, and ready state a test scripts."""
 
@@ -3594,9 +3628,9 @@ def test_load_bounds_a_stalled_document_parse() -> None:
         ) -> bool:
             del until, timeout
             if not self.loaded:
-                self.loaded = True  # The first wait is the initial load.
+                self.loaded = True
                 return True
-            await asyncio.Event().wait()  # Parses forever.
+            await asyncio.Event().wait()
             raise AssertionError("unreachable")
 
     async def go() -> float:
@@ -3689,9 +3723,6 @@ def test_load_settle_marks_success_body(monkeypatch: pytest.MonkeyPatch) -> None
     assert calls == [True]
 
 
-# -- _load tab close ----------------------------------------------------------
-
-
 class _SlowCancelTab(_FakeTab):
     """A tab whose close hangs, then does real work while cancelling."""
 
@@ -3775,9 +3806,6 @@ def test_tab_close_logs_timeout_and_failure_exactly(
     assert isinstance(error_info, tuple)
     assert error_info[1] is browser.last_tab.error
     assert error_info[2] is not None
-
-
-# -- BrowserPool --------------------------------------------------------------
 
 
 @dataclass(slots=True, kw_only=True)
@@ -4187,7 +4215,7 @@ def test_pool_reconnects_a_dead_connection(connects: _Connects) -> None:
 
         async def go() -> None:
             first = await pool.browser(_PROFILE, headless=True)
-            cast(_FakeBrowser, first).connection.closed = True  # Chrome exited.
+            cast(_FakeBrowser, first).connection.closed = True
             second = await pool.browser(_PROFILE, headless=True)
             assert second is not first
 
@@ -4579,7 +4607,6 @@ def test_a_live_tab_no_one_sees_any_more_is_frozen() -> None:
     finally:
         pool.shutdown()
     assert {tab.target_id for tab in browser.tabs if _frozen(tab)} == {"covered"}
-    # A closed tab is forgotten; one another action holds is left to it.
     assert pool.live_tabs == {"seen", "busy", "current"}
 
 
@@ -4722,9 +4749,6 @@ def test_no_usable_chrome_is_reported_before_any_launch(
         match=r"^No Chrome found; install Google Chrome or a non-snap Chromium\.$",
     ):
         zendriver._shared_chrome(tmp_path / "profile", headless=True)
-
-
-# -- _shared_chrome, _launch_lock, _devtools_port ------------------------------
 
 
 def _port_4242(profile_dir: Path) -> int:
@@ -5510,9 +5534,6 @@ def test_devtools_port_without_a_readable_active_port_is_none(
     assert zendriver._devtools_port(profile, proc_root=tmp_path / "proc") is None
 
 
-# -- _chrome_for_testing ------------------------------------------------------
-
-
 def _fetch_browser_install(
     root: Path,
     build: str,
@@ -5692,9 +5713,6 @@ def test_an_intel_download_is_found(roots: tuple[Path, Path]) -> None:
         arch="chrome-mac-x64",
     )
     assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
-
-
-# -- open_window, _watch_window, _close_chrome -------------------------------
 
 
 def test_open_window_requests_shared_headed_mode(
@@ -6244,9 +6262,6 @@ def test_a_site_that_will_not_open_spares_the_window(
     assert record.getMessage() == "could not open https://bad.example/"
     assert isinstance(record.exc_info, tuple)
     assert isinstance(record.exc_info[1], RuntimeError)
-
-
-# -- main ---------------------------------------------------------------------
 
 
 def test_main_prints_lifecycle_and_opens_url(

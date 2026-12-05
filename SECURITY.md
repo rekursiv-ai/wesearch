@@ -22,6 +22,19 @@ Include:
 
 Please do not open public issues for vulnerabilities until we have investigated and coordinated disclosure.
 
+## Known limitations
+
+- DNS rebinding in the Chrome backend. A host's address is checked by
+  wesearch's own lookup before each request, but Chrome resolves the name
+  again itself; a name that answers publicly to the first lookup and privately
+  to the second reaches a loopback or private address. Checking the address
+  Chrome connected to instead would refuse every page for a Chrome behind a
+  local proxy, which reports the proxy's address.
+- Pages that load between browser actions. A tab a person can see is left
+  running so it does not show blank, so its page may navigate while no
+  request guard is installed. The next action reads that page with only the
+  lookup check above.
+
 ## Scope
 
 Security reports are especially useful for:

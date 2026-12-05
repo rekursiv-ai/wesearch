@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeVar
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import asyncio
 import base64
+import shutil
 
 from treekle import from_plain
 from zendriver.cdp import page, target
@@ -27,9 +28,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-_T = TypeVar("_T")
-
-
 class _Element:
     def __init__(self) -> None:
         self.node_name = "INPUT"
@@ -37,7 +35,6 @@ class _Element:
         self.keys: list[SpecialKeys | list[KeyEvents.Payload]] = []
         self.scripts: list[str] = []
         self.scrolled = 0
-        # Where the element's box centers on screen; ``None`` when not rendered.
         self.center: tuple[float, float] | None = (40.0, 12.5)
 
     async def click(self) -> None:
@@ -60,7 +57,6 @@ class _Tab:
     def __init__(self, tab_id: str, url: str) -> None:
         self.target_id = tab_id
         self.title = "Signup"
-        # zendriver's cached copy, which a long-lived connection lets go stale.
         self.url = url
         self.live_url = url
         self.closed = False
@@ -74,7 +70,6 @@ class _Tab:
         self.clicks: list[tuple[float, float]] = []
         self.scrolls = 0
         self.matched: list[str] = ["first post\nline two", "second post"]
-        # Chrome's ``errorText`` for a navigation that failed, e.g. DNS.
         self.navigation_error = ""
         self.snapshot: dict[str, object] = {
             "title": "Signup",
@@ -96,7 +91,7 @@ class _Tab:
     async def evaluate(self, expression: str, *, await_promise: bool = False) -> object:
         if expression == "document.readyState":
             return self.ready_state if self.ready else "loading"
-        if expression == api._SCROLL:
+        if "window.scrollBy" in expression:
             assert await_promise
             self.scrolls += 1
             return None
@@ -104,7 +99,7 @@ class _Tab:
             return {"title": self.title, "texts": self.matched, "valid": True}
         if expression == api._matches_script("[broken"):
             return {"title": self.title, "texts": list[str](), "valid": False}
-        assert expression == api._INSPECT
+        assert "querySelectorAll('input:not([type=hidden])" in expression
         return self.snapshot
 
     def add_handler(self, event_type: object, handler: Callable[..., object]) -> None:
@@ -131,7 +126,6 @@ class _Tab:
         if payload["method"] != "Page.getNavigationHistory":
             self.commands.append(payload)
             return None
-        # Chrome's history keeps the URL its error page replaced.
         return 0, [
             page.NavigationEntry(
                 id_=0,
@@ -207,7 +201,6 @@ class _Pool:
         self.mode_calls: list[tuple[Path, bool | None, bool]] = []
         self.headless = True
         self.live_tabs: set[str] = set()
-        # The tab each sweep left to its caller, one entry per action.
         self.sweeps: list[str] = []
 
     async def freeze_unseen(self, browser: _Browser, *, busy: str) -> None:
@@ -232,7 +225,7 @@ class _Pool:
             self.headless = headless
         return self.headless, changed
 
-    def run(self, coro: Coroutine[object, object, _T], *, timeout_sec: float) -> _T:
+    def run[T](self, coro: Coroutine[object, object, T], *, timeout_sec: float) -> T:
         assert timeout_sec > 0
         self.run_timeouts.append(timeout_sec)
         if self.failure is not None:
@@ -240,7 +233,7 @@ class _Pool:
             raise self.failure
         if self.check_inner_timeout:
 
-            async def bounded() -> _T:
+            async def bounded() -> T:
                 async with asyncio.timeout(0.5) as outer:
                     try:
                         return await coro
@@ -303,7 +296,6 @@ def driver(
     monkeypatch.setattr(zendriver, "get_browser_pool", get_pool, raising=False)
     monkeypatch.setattr(zendriver, "guard_requests", pool.guard, raising=False)
     monkeypatch.setattr(api, "pinned_host", _public_host, raising=False)
-    # The real probe asks a public echo service; an unknown egress is a valid key.
     monkeypatch.setattr(api, "egress_ip", _unknown_egress, raising=False)
     return pool, session
 
@@ -533,7 +525,6 @@ def test_a_failed_navigation_is_reported_not_inspected(
         )
     assert caught.value.status == 0
     assert caught.value.body == b"net::ERR_NAME_NOT_RESOLVED"
-    # A tab the action opened is closed with it; the user's is left alone.
     assert [tab.closed for tab in pool.chrome.tabs] == (
         [False, True] if action == "open" else [False]
     )
@@ -692,6 +683,178 @@ def test_invalid_selector_is_a_browser_error(
     assert str(caught.value) == "Browser selector is not valid CSS."
 
 
+@pytest.fixture
+def posts() -> str:
+    return "[1] alpha post\nabout JEPA\n\n[2] beta post\nabout LLMs"
+
+
+@pytest.mark.parametrize("action", ["inspect", "scroll"])
+@pytest.mark.parametrize("rg", [True, False], ids=["rg", "python"])
+def test_a_pattern_returns_only_matching_lines_of_the_whole_page(
+    driver: tuple[_Pool, FetchSession],
+    monkeypatch: pytest.MonkeyPatch,
+    posts: str,
+    action: api.BrowserAction,
+    rg: bool,
+) -> None:
+    """Measured live: inspecting one X timeline returned ~49k tokens.
+
+    The page is searched whole; ``max_chars`` bounds only what matched.
+    """
+    pool, session = driver
+    found = shutil.which("rg")
+    if rg and found is None:
+        pytest.skip("ripgrep is not installed")
+
+    def which(name: str) -> str | None:
+        del name
+        return found if rg else None
+
+    monkeypatch.setattr(shutil, "which", which)
+    pool.chrome.tabs[0].snapshot["text"] = "x" * 100 + "\n" + posts
+    result = api.browser(
+        action,
+        tab_id="existing",
+        pattern="jepa",
+        ignore_case=True,
+        before=1,
+        max_chars=50,
+        session=session,
+    )
+    assert result.text == "2-[1] alpha post\n3:about JEPA"
+    assert not result.truncated
+    assert not result.elements
+
+
+@pytest.mark.parametrize(
+    ("flags", "text", "truncated"),
+    [
+        ({"pattern": "post", "only_matching": True}, "1:post\n4:post", False),
+        ({"pattern": "post", "invert": True, "max_count": 1}, "2:about JEPA", False),
+        ({"pattern": "LLM", "word": True}, "(no matches)", False),
+        ({"pattern": "a.out", "fixed": True}, "(no matches)", False),
+        ({"pattern": "a.out"}, "2:about JEPA\n5:about LLMs", False),
+        ({"pattern": "zzz", "max_chars": 12}, "(no matches)", False),
+        (
+            {"pattern": "about", "after": 0, "context": 1},
+            "1-[1] alpha post\n2:about JEPA\n3-\n4-[2] beta post\n5:about LLMs",
+            False,
+        ),
+        ({"pattern": "about", "max_chars": 5}, "2:abo", True),
+        (
+            {"pattern": "alpha.*\\n.*JEPA", "multiline": True},
+            "1:[1] alpha post\n2:about JEPA",
+            False,
+        ),
+    ],
+)
+def test_a_pattern_takes_greps_flags(
+    driver: tuple[_Pool, FetchSession],
+    posts: str,
+    flags: _Search,
+    text: str,
+    truncated: bool,
+) -> None:
+    pool, session = driver
+    pool.chrome.tabs[0].snapshot["text"] = posts
+    result = api.browser(
+        "inspect",
+        tab_id="existing",
+        pattern=flags["pattern"],
+        only_matching=flags.get("only_matching", False),
+        invert=flags.get("invert", False),
+        max_count=flags.get("max_count", 0),
+        word=flags.get("word", False),
+        fixed=flags.get("fixed", False),
+        after=flags.get("after", 0),
+        context=flags.get("context", 0),
+        multiline=flags.get("multiline", False),
+        max_chars=flags.get("max_chars", 20_000),
+        session=session,
+    )
+    assert result.text == text
+    assert result.truncated is truncated
+
+
+class _Search(TypedDict):
+    pattern: str
+    only_matching: NotRequired[bool]
+    invert: NotRequired[bool]
+    max_count: NotRequired[int]
+    word: NotRequired[bool]
+    fixed: NotRequired[bool]
+    after: NotRequired[int]
+    context: NotRequired[int]
+    multiline: NotRequired[bool]
+    max_chars: NotRequired[int]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "text"),
+    [
+        ("jepa", "(no matches)"),
+        ("about", "2:about JEPA\n5:about LLMs"),
+        ("LLM", "5:about LLMs"),
+    ],
+)
+def test_a_pattern_alone_searches_as_grep_does_by_default(
+    driver: tuple[_Pool, FetchSession],
+    posts: str,
+    pattern: str,
+    text: str,
+) -> None:
+    pool, session = driver
+    pool.chrome.tabs[0].snapshot["text"] = posts
+    result = api.browser("inspect", tab_id="existing", pattern=pattern, session=session)
+    assert result.text == text
+
+
+def test_a_pattern_spans_lines_only_when_asked(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    _, session = driver
+    with pytest.raises(ValueError, match="multiline"):
+        api.browser(
+            "inspect",
+            tab_id="existing",
+            pattern="post\\nabout",
+            session=session,
+        )
+
+
+def test_a_bad_pattern_is_the_callers_error(driver: tuple[_Pool, FetchSession]) -> None:
+    _, session = driver
+    with pytest.raises(ValueError, match="regex"):
+        api.browser("inspect", tab_id="existing", pattern="(", session=session)
+
+
+@pytest.mark.parametrize(
+    ("action", "extra", "message"),
+    [
+        ("click", {"selector": "#email"}, "pattern is accepted only"),
+        ("screenshot", {}, "pattern is accepted only"),
+        ("inspect", {"before": -1}, "at least 0"),
+    ],
+)
+def test_a_search_that_cannot_run_is_refused_before_chrome(
+    driver: tuple[_Pool, FetchSession],
+    action: api.BrowserAction,
+    extra: dict[str, str | int],
+    message: str,
+) -> None:
+    pool, session = driver
+    with pytest.raises(ValueError, match=message):
+        api.browser(
+            action,
+            tab_id="existing",
+            pattern="x",
+            selector=str(extra.get("selector", "")),
+            before=int(extra.get("before", 0)),
+            session=session,
+        )
+    assert not pool.attached
+
+
 def test_matches_script_quotes_the_selector_as_data() -> None:
     script = api._matches_script('a"]); alert(1); (["')
     assert 'querySelectorAll("a\\"]); alert(1); ([\\"")' in script
@@ -837,7 +1000,6 @@ def test_actions_apply_the_shared_request_guard(
     assert guard["initial_url"] == "https://example.com/account"
     assert guard["allow_private_hosts"] is False
     assert guard["headers"] == {}
-    # A tab a person can see is left running, and recorded where the pool sweeps.
     assert guard["live_tabs"] is pool.live_tabs
 
 

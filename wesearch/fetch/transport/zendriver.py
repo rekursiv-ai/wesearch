@@ -15,7 +15,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Mapp
 from html import unescape
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import argparse
@@ -84,11 +84,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_T = TypeVar("_T")
-
 _AGENT_TAB: Final = "about:blank#wesearch-agent"
 
-# Every Chrome this process launched, for :meth:`BrowserPool.shutdown` in tests.
 _launched: list[subprocess.Popen[bytes]] = []
 
 
@@ -305,7 +302,6 @@ async def on_screen(tab: zendriver.Tab) -> bool:
         )
     except connection.ProtocolException:
         return False
-    # `zendriver` types a returned value as ``Any``; this one is a string.
     return cast(object, shown.value) == "visible"
 
 
@@ -324,7 +320,7 @@ async def freeze(tab: zendriver.Tab) -> None:
     try:
         await tab.send(zendriver.cdp.page.set_web_lifecycle_state("frozen"))
     except connection.ProtocolException as error:
-        # No page, no timers. zendriver appends the command to the message.
+        # `zendriver` appends the command to Chrome's message.
         if not str(error).startswith("Not attached to an active page"):
             raise
 
@@ -342,7 +338,7 @@ async def open_agent_tab(browser: zendriver.Browser) -> zendriver.Tab:
       tab: The new tab, at ``about:blank``.
 
     """
-    return await browser.get(_AGENT_TAB, new_tab=True)
+    return await _new_tab(browser, _AGENT_TAB)
 
 
 def open_window(url: str, *, profile_dir: Path, gate: Gate) -> None:
@@ -420,7 +416,6 @@ class BrowserPool:
         """
         for tab_id in sorted(self.live_tabs - {busy}):
             lock = self.tab_lock(tab_id)
-            # Another action holds it, and decides it as it finishes.
             if lock.locked():
                 continue
             async with lock:
@@ -434,7 +429,12 @@ class BrowserPool:
                     await freeze(tab)
                 self.live_tabs.discard(tab_id)
 
-    def run(self, coro: Coroutine[object, object, _T], *, timeout_sec: float = 0) -> _T:
+    def run[T](
+        self,
+        coro: Coroutine[object, object, T],
+        *,
+        timeout_sec: float = 0,
+    ) -> T:
         """Run ``coro`` on the pool's loop; return its result.
 
         Args:
@@ -449,7 +449,7 @@ class BrowserPool:
           TimeoutError: If the wait exceeds ``timeout_sec``.
 
         """
-        future: Future[_T] = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        future: Future[T] = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
             return future.result(timeout=timeout_sec or None)
         except BaseException:
@@ -571,7 +571,6 @@ class BrowserPool:
             devtools = browser.connection
             if remaining <= 0 or devtools is None:
                 continue
-            # With this process gone, nothing would re-freeze a tab it left running.
             if self.live_tabs:
                 try:
                     self.run(self._freeze_live(browser), timeout_sec=remaining)
@@ -647,8 +646,6 @@ def main() -> int:
     return 0
 
 
-# ``shell_wait_sec`` bounds the wait for a script to fill a page that loaded
-# empty, which is re-read every ``shell_poll_sec``.
 async def _load(
     pool: BrowserPool,
     url: str,
@@ -997,7 +994,9 @@ def _chrome_for_testing(*, platform: str = sys.platform) -> str:
         # Puppeteer uses ~/.cache on every platform, macOS included.
         Path(
             os.environ.get("PUPPETEER_CACHE_DIR")
-            or Path.home() / ".cache" / "puppeteer",  # noqa: TID251 -- vendor fixed path, not ours (AGENTS.md rule 3)  # house-ignore[xdg-literal] -- Vendor CLI's fixed home path, not ours (AGENTS.md rule 3).
+            or Path.home()
+            / ".cache"
+            / "puppeteer",  # house-ignore[xdg-literal] -- Puppeteer's own fixed cache path, not ours (AGENTS.md rule 3).
         )
         / "chrome",
         Path(
@@ -1103,7 +1102,7 @@ async def _open_window_pages(
     locked = [page for page in challenged_urls(gate=gate) if page != url]
     for page in (url, *locked):
         try:
-            tab = await browser.get("about:blank", new_tab=True)
+            tab = await _new_tab(browser, "about:blank")
             await tab.get(page)
         except Exception:
             logger.warning("could not open %s", page, exc_info=True)
@@ -1384,7 +1383,6 @@ class _RequestGuard:
                         zendriver.cdp.page.get_navigation_history(),
                     )
                 except connection.ProtocolException as error:
-                    # `zendriver` leaves it untyped: Chrome's message, or None.
                     if not str(cast(str | None, error.message)).startswith(
                         "Not attached to an active page",
                     ):
@@ -1557,3 +1555,13 @@ class _RequestGuard:
                 if self._live_tabs is not None:
                     self._live_tabs.discard(str(self._tab.target_id))
             await self._tab.send(zendriver.cdp.fetch.disable())
+
+
+async def _new_tab(browser: zendriver.Browser, url: str) -> zendriver.Tab:
+    """Open ``url`` in a new tab, or a new window when Chrome has none open."""
+    try:
+        return await browser.get(url, new_tab=True)
+    except connection.ProtocolException as error:
+        if "no browser is open" not in str(error):
+            raise
+    return await browser.get(url, new_window=True)

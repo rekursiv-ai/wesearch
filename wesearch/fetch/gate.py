@@ -125,9 +125,6 @@ SITE_POLICIES: Final[tuple[GatePolicy, ...]] = (
         cooldown_sec=2.0,
         max_cooldown_sec=60.0,
     ),
-    # About 100 post pages in 3 minutes, from one logged-in browser, got an X
-    # account rate-limited (2026-12-03). A person reading opens one every few
-    # seconds; this pace is that, not a measured safe limit.
     GatePolicy(host="x.com", interval_sec=5.0, jitter_sec=3.0, burst=5),
     # S2's authenticated tier is 1 request/s across every holder of the key.
     GatePolicy(

@@ -741,6 +741,17 @@ def test_browser_forwards_all_arguments_and_returns_native_image(
         "key": "",
         "max_chars": 17,
         "timeout_sec": 4.5,
+        "pattern": "jepa",
+        "ignore_case": True,
+        "before": 1,
+        "after": 2,
+        "context": 3,
+        "invert": True,
+        "word": True,
+        "fixed": True,
+        "only_matching": True,
+        "max_count": 4,
+        "multiline": True,
     }
     result = asyncio.run(server.mcp.call_tool("web_browser", arguments))
     assert isinstance(result, mcp_types.CallToolResult)
