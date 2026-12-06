@@ -289,7 +289,8 @@ class _FakeTab:
         self.content_reads = 0
         self._index = 0
         self._is_parsing = False
-        self._page_attached = True
+        self._page_attached = asyncio.Event()
+        self._page_attached.set()
         self._paused: dict[str, fetch.RequestPaused] = {}
         self.user_agent = "Mozilla/5.0 (X11; Linux x86_64) Chrome/158.0.0.0"
         self.visibility = "hidden"
@@ -370,7 +371,7 @@ class _FakeTab:
         method = from_plain(payload.get("method"), str, default="")
         if (
             method in ("Page.setWebLifecycleState", "Page.getNavigationHistory")
-            and not self._page_attached
+            and not self._page_attached.is_set()
         ):
             raise _cdp_error(
                 method,
@@ -380,7 +381,7 @@ class _FakeTab:
         if method == "Page.navigate":
             await self.navigate(from_plain(params["url"], str))
             error_text = self.navigation_error or (
-                None if self._page_attached else "net::ERR_ACCESS_DENIED"
+                None if self._page_attached.is_set() else "net::ERR_ACCESS_DENIED"
             )
             if error_text is None:
                 # Chrome commits the document after it replies, as a main-frame
@@ -391,12 +392,12 @@ class _FakeTab:
                     _main_frame_navigated(),
                 )
             # Measured: no page for ~25ms after these, until the error page commits.
-            elif self._page_attached and error_text in (
+            elif self._page_attached.is_set() and error_text in (
                 "net::ERR_ACCESS_DENIED",
                 "net::ERR_NAME_NOT_RESOLVED",
                 "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
             ):
-                self._page_attached = False
+                self._page_attached.clear()
                 asyncio.get_running_loop().call_later(0.01, self._commit_error_page)
             return ("main", "loader", error_text, None)
         if method == "Page.getNavigationHistory":
@@ -413,6 +414,11 @@ class _FakeTab:
             return ("1.3", "Chrome/158.0.0.0", "@0", self.user_agent, "15.8")
         if method == "Page.createIsolatedWorld":
             return runtime.ExecutionContextId(7)
+        if method == "Runtime.evaluate" and params == {"expression": "0"}:
+            # ``page_url``'s probe of a detached tab: DevTools holds it until the
+            # navigation finishes, here the error page's commit.
+            await self._page_attached.wait()
+            return runtime.RemoteObject(type_="number", value=0), None
         if method == "Runtime.evaluate":
             assert params == {
                 "expression": "document.visibilityState",
@@ -431,13 +437,13 @@ class _FakeTab:
                 and refused.resource_type == network.ResourceType.DOCUMENT
                 and refused.frame_id == self.target_id
             ):
-                self._page_attached = False
+                self._page_attached.clear()
                 asyncio.get_running_loop().call_later(0.01, self._commit_error_page)
         return None
 
     def _commit_error_page(self) -> None:
         """Commit Chrome's error page: the tab has a page again, and says so."""
-        self._page_attached = True
+        self._page_attached.set()
         self._dispatch(
             self.handlers,
             _main_frame_navigated("chrome-error://chromewebdata/"),
@@ -1036,6 +1042,7 @@ def test_chrome_keeps_a_public_pages_frames_off_the_private_network(
     test marks the two servers public, as an internet page would be.
     """
     monkeypatch.setattr(_CrossSiteFrames, "served", [])
+    _loopback_or_skip("127.0.0.2", "127.0.0.4")
     outer = ThreadingHTTPServer(("127.0.0.1", 0), _CrossSiteFrames)
     frame = ThreadingHTTPServer(("127.0.0.4", 0), _CrossSiteFrames)
     private = ThreadingHTTPServer(("127.0.0.2", 0), _CrossSiteFrames)
@@ -1197,6 +1204,18 @@ def _launchable_chrome_or_skip(*, platform: str = sys.platform) -> None:
             )
     elif chrome_binary() is None:
         pytest.skip("No non-snap Chrome on PATH.")
+
+
+def _loopback_or_skip(*addresses: str) -> None:
+    """Skip unless this host serves on every loopback address given."""
+    for address in addresses:
+        with socket.socket() as probe:
+            try:
+                probe.bind((address, 0))
+            except OSError as error:
+                # Linux routes all of 127/8 to lo; macOS binds 127.0.0.1 alone
+                # unless an alias adds another (ifconfig lo0 alias).
+                pytest.skip(f"This host serves on no {address}: {error}")
 
 
 def test_fetch_zendriver_defaults_are_the_fetch_contract() -> None:
@@ -2754,6 +2773,32 @@ async def test_request_guard_surfaces_private_request_before_release(
     assert not tab.continued_requests
     assert not tab.paused_handlers
     assert not tab.closed
+
+
+@pytest.mark.asyncio
+async def test_page_url_read_before_a_refused_document_s_error_page_commits() -> None:
+    """A fast host reaches the read inside the fake's 10 ms gap before the commit."""
+    tab = _FakeTab(content="ok", href="https://public.example/")
+
+    async def go() -> None:
+        async with zendriver.guard_requests(
+            cast(Tab, tab),
+            deadline=asyncio.get_running_loop().time() + 1,
+        ) as guard:
+            tab.pause_request(
+                _request_paused(
+                    "http://169.254.169.254/",
+                    resource_type=network.ResourceType.DOCUMENT,
+                ),
+            )
+            for _ in range(32):
+                await asyncio.sleep(0)
+            assert tab.failed_requests == ["req-1"]
+            assert await guard.page_url() == "https://public.example/"
+            await guard.drain()
+
+    with pytest.raises(ValueError, match="non-public"):
+        await go()
 
 
 @pytest.mark.parametrize(
@@ -6353,13 +6398,40 @@ def test_no_prose_cites_a_line_number_in_this_package() -> None:
     kinds rather than any ``word.word:digits``, which would sweep in
     ``example.com:443``.
     """
-    package = _CWD.parent.parent
+    offenders = _cited_lines(_CWD.parent.parent)
+
+    assert offenders == [], (
+        "prose cites a line number, which silently rots -- name the symbol "
+        f"instead: {offenders}"
+    )
+
+
+def test_the_line_number_scan_reads_the_package_s_own_files_alone(
+    tmp_path: Path,
+) -> None:
+    """The public export copies the monorepo's ``lib`` modules into ``lib/``.
+
+    Their tests hold ``rg`` output, a file's name and a line number, as data, and
+    they are no part of this package's prose in the monorepo either.
+    """
+    # Each citation is built at run time: written whole here, it would cite itself.
+    (tmp_path / "lib" / "files").mkdir(parents=True)
+    (tmp_path / "lib" / "files" / "grep_test.py").write_text(f'rows = ["a.py:{2}"]\n')
+    (tmp_path / "fetch").mkdir()
+    (tmp_path / "fetch" / "own.py").write_text(f"# Read fetch/own.py:{12} first.\n")
+
+    assert _cited_lines(tmp_path) == [f"fetch/own.py:{1}: fetch/own.py:{12}"]
+
+
+def _cited_lines(package: Path) -> list[str]:
+    """Return each line of ``package``'s own modules that cites a line number."""
     citation = re.compile(
         r"\b[\w./-]+\.(?:py|pyi|toml|ya?ml|cfg|ini|txt|md|sh|json|lock):\d+",
     )
-    offenders = [
+    return [
         f"{path.relative_to(package)}:{number}: {match.group(0)}"
         for path in sorted(package.rglob("*.py"))
+        if path.relative_to(package).parts[0] != "lib"
         for number, line in enumerate(
             path.read_text(encoding="utf-8").splitlines(),
             start=1,
@@ -6367,11 +6439,6 @@ def test_no_prose_cites_a_line_number_in_this_package() -> None:
         for match in [citation.search(line)]
         if match is not None
     ]
-
-    assert offenders == [], (
-        "prose cites a line number, which silently rots -- name the symbol "
-        f"instead: {offenders}"
-    )
 
 
 if __name__ == "__main__":
