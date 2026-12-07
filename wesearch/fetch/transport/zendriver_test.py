@@ -41,6 +41,7 @@ import asyncio_atexit
 import pytest
 
 from wesearch.chrome.capture import chrome_binary
+from wesearch.fetch.challenge import is_shell
 from wesearch.fetch.gate import FileGate, GatePolicy
 from wesearch.fetch.session import default_session
 from wesearch.fetch.transport import zendriver
@@ -131,7 +132,11 @@ class _FakeCookieJar:
 # the fake and be rejected in production -- the exact direction a test must never fail
 # in. Only the two fields the transport reads carry meaning; the rest are the shape the
 # class requires.
-def _main_frame_navigated(url: str = "https://walled.example/") -> page.FrameNavigated:
+def _main_frame_navigated(
+    url: str = "https://walled.example/",
+    *,
+    unreachable_url: str | None = None,
+) -> page.FrameNavigated:
     """Return a real ``FrameNavigated`` for the MAIN frame (``parent_id is None``)."""
     frame = page.Frame(
         id_=page.FrameId("main"),
@@ -146,11 +151,23 @@ def _main_frame_navigated(url: str = "https://walled.example/") -> page.FrameNav
         ),
         gated_api_features=[],
         parent_id=None,
+        unreachable_url=unreachable_url,
     )
     return page.FrameNavigated(frame=frame, type_=page.NavigationType.NAVIGATION)
 
 
 _TAB_ID = "tab-1"
+
+_CHROME_ERROR_PAGE: Final = (
+    '<!DOCTYPE html><html dir="ltr" lang="en"><head><script>loadTimeDataRaw = {};'
+    '</script></head><body class="neterror"><div id="main-message"><h1><span>This'
+    " example.com page can\u2019t be found</span></h1><p>No webpage was found for the"
+    " web address: <strong>https://example.com/gone</strong></p><div"
+    ' class="error-code">HTTP ERROR 404</div></div><script>jstProcess();</script>'
+    "</body></html>"
+)
+"""Chrome's own page for an empty 4xx/5xx, cut down: measured, its scripts and short
+text (188 visible characters of 185 KB) make ``is_shell`` call it a shell."""
 
 
 def _document_response(
@@ -441,12 +458,17 @@ class _FakeTab:
                 asyncio.get_running_loop().call_later(0.01, self._commit_error_page)
         return None
 
+    # Measured (Chrome 158, an empty 404 and 500): the commit names the page
+    # ``chrome-error://chromewebdata/`` and the URL it could not show.
     def _commit_error_page(self) -> None:
         """Commit Chrome's error page: the tab has a page again, and says so."""
         self._page_attached.set()
         self._dispatch(
             self.handlers,
-            _main_frame_navigated("chrome-error://chromewebdata/"),
+            _main_frame_navigated(
+                "chrome-error://chromewebdata/",
+                unreachable_url=self.navigations[-1] if self.navigations else None,
+            ),
         )
 
     async def wait(self) -> None:
@@ -3447,18 +3469,23 @@ def test_load_reports_an_empty_error_response_by_its_status() -> None:
     """Chrome flags an empty 4xx/5xx body as a navigation error; the server answered.
 
     Measured live: ``httpbin.org/status/404`` failed as a connection error,
-    status 0, which the fallback chain treats as unreachable.
+    status 0, which the fallback chain treats as unreachable. The page shown is
+    Chrome's own, which no script of the server's fills: it is read once, not
+    polled as a shell for half the budget.
     """
     tab = _FakeTab(
-        content="",
+        content=_CHROME_ERROR_PAGE,
         href="https://example.com/gone",
         responses=[_document_response("https://example.com/gone", 404)],
     )
     tab.navigation_error = "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
+    # As Chrome's is: a page an app's script would fill, were it the server's.
+    assert is_shell(_CHROME_ERROR_PAGE.encode())
     with pytest.raises(FetchError) as error:
         _load_page(_browser_with(tab), "https://example.com/gone")
     assert error.value.status == 404
     assert error.value.url == "https://example.com/gone"
+    assert tab.content_reads == 1
 
 
 @pytest.mark.parametrize("status", [204, 200], ids=["no-content", "download"])
@@ -3472,13 +3499,20 @@ def test_an_aborted_load_reports_the_response_chrome_received(status: int) -> No
     tab = _FakeTab(
         content="",
         href="https://example.com/file",
-        responses=[_document_response("https://example.com/file", status)],
+        responses=[
+            _document_response(
+                "https://example.com/file",
+                status,
+                {"Content-Type": "application/zip"},
+            ),
+        ],
     )
     tab.navigation_error = "net::ERR_ABORTED"
     with pytest.raises(FetchError) as error:
         _load_page(_browser_with(tab), "https://example.com/file")
     assert error.value.status == status
     assert error.value.url == "https://example.com/file"
+    assert error.value.headers == {"content-type": "application/zip"}
     assert error.value.body == b"net::ERR_ABORTED"
 
 

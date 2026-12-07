@@ -363,7 +363,7 @@ async def _perform(
                     live_tabs=pool.live_tabs,
                 ) as guard:
                     if action in ("open", "navigate"):
-                        await guard.navigate(url)
+                        _ = await guard.navigate(url)
                     elif action in ("click", "fill", "press"):
                         await _control(tab, action, selector, text, key)
                     elif action == "scroll":
