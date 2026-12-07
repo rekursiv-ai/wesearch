@@ -716,7 +716,7 @@ async def _load(
                         zendriver.cdp.network.Headers(ambient),
                     ),
                 )
-            await guard.navigate(url)
+            error_page = await guard.navigate(url)
             # zendriver's own 10s default would cut short a load with more budget.
             await tab.wait_for_ready_state(
                 "complete",
@@ -741,9 +741,11 @@ async def _load(
                     on_success_body=True,
                 ) is not None or redirects_soon(page)
                 # Ready state "complete" can come before an app's scripts fill the
-                # page in place, with no navigation to wait on.
+                # page in place, with no navigation to wait on; not Chrome's own
+                # error page.
                 filling = (
                     not walled
+                    and not error_page
                     and is_shell(payload.encode())
                     and loop.time() < shell_deadline
                 )
@@ -1296,7 +1298,7 @@ class _RequestGuard:
             self._commit.clear()
             await self._commit.wait()
 
-    async def navigate(self, url: str) -> None:
+    async def navigate(self, url: str) -> bool:
         """Navigate the tab to ``url``; return once Chrome commits its document.
 
         zendriver's ``Tab.get`` discards Chrome's ``errorText``, so a DNS or
@@ -1304,6 +1306,10 @@ class _RequestGuard:
 
         Args:
           url: Destination.
+
+        Returns:
+          error_page: Whether the tab shows Chrome's own page for an empty 4xx/5xx
+            body, which runs no script of the server's.
 
         Raises:
           Exception: A request this guard refused, before the failure it caused.
@@ -1341,6 +1347,7 @@ class _RequestGuard:
                 raise FetchError(answered_url, status, headers, error_text.encode())
             raise FetchError(url, 0, {}, error_text.encode())
         await self._tab.wait()
+        return error_text is not None
 
     async def on_navigated(self, event: object, *_unused: object) -> None:
         """Record each main-frame commit and its loader, for :meth:`navigate`.
