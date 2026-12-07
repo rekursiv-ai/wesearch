@@ -16,8 +16,8 @@ import importlib
 import os
 import socket
 import stat
-import subprocess
 import sys
+import typing
 
 from curl_cffi import (
     CurlError,
@@ -28,6 +28,7 @@ from curl_cffi.requests import Headers
 
 import pytest
 
+from wesearch import fetch as fetch_package
 from wesearch.chrome.headers import (
     chrome_headers_for_google,
     chrome_identity_headers,
@@ -833,23 +834,35 @@ def test_curl_is_unavailable_where_its_native_library_fails(
     assert caplog.text.count("curl_cffi is unavailable") == 1
 
 
-def test_fetch_imports_and_resolves_stdlib_without_curl_cffi() -> None:
-    program = (
-        "import sys\n"
-        "sys.modules['curl_cffi'] = None\n"
-        "import typing\n"
-        "from wesearch.fetch import ContentParams, resolve_transport\n"
-        "typing.get_type_hints(ContentParams)\n"
-        "print(resolve_transport('curl'))\n"
-    )
-    done = subprocess.run(  # noqa: S603 -- fixed interpreter and program.
-        [sys.executable, "-c", program],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "stdlib"
+def test_fetch_imports_and_resolves_stdlib_without_curl_cffi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The package imports afresh with no curl_cffi to import, and falls back.
+
+    In process, not a fresh interpreter (147 ms): the package is reloaded with each
+    of its modules and curl_cffi's hidden, then put back as it was.
+    """
+    package = fetch_package.__name__
+    before = set(sys.modules)
+    kept = dict(fetch_package.__dict__)
+    for name in [*before]:
+        if name.startswith((f"{package}.", "curl_cffi.")):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "curl_cffi", None)
+    try:
+        _ = importlib.reload(fetch_package)
+        hints = typing.get_type_hints(fetch_package.ContentParams)
+        fresh = fetch_package.resolve_transport
+        transport = fresh("curl")
+    finally:
+        for name in set(sys.modules) - before:
+            del sys.modules[name]
+        fetch_package.__dict__.clear()
+        fetch_package.__dict__.update(kept)
+
+    assert fresh is not fetch_package.resolve_transport
+    assert hints
+    assert transport == "stdlib"
 
 
 if __name__ == "__main__":
