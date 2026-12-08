@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import abc
 from pathlib import Path
 from threading import Barrier, Thread
 from typing import TYPE_CHECKING, cast, override
@@ -28,7 +29,6 @@ from curl_cffi.requests import Headers
 
 import pytest
 
-from wesearch import fetch as fetch_package
 from wesearch.chrome.headers import (
     chrome_headers_for_google,
     chrome_identity_headers,
@@ -834,33 +834,46 @@ def test_curl_is_unavailable_where_its_native_library_fails(
     assert caplog.text.count("curl_cffi is unavailable") == 1
 
 
+class _NoCurlCffi(abc.MetaPathFinder):
+    """Refuse every ``curl_cffi`` import, as an interpreter without it would."""
+
+    @override
+    def find_spec(self, fullname: str, path: object, target: object = None) -> None:
+        """Raise for ``curl_cffi`` and its modules; leave any other to the next finder."""
+        del path, target
+        if fullname.partition(".")[0] == "curl_cffi":
+            raise ModuleNotFoundError(fullname, name=fullname)
+
+
 def test_fetch_imports_and_resolves_stdlib_without_curl_cffi(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The package imports afresh with no curl_cffi to import, and falls back.
 
-    In process, not a fresh interpreter (147 ms): the package is reloaded with each
-    of its modules and curl_cffi's hidden, then put back as it was.
+    In process, not a fresh interpreter (147 ms): every ``wesearch`` and
+    ``curl_cffi`` module is dropped, any import of ``curl_cffi`` raises, and the
+    fetch package is imported anew; all of it is put back after.
     """
-    package = fetch_package.__name__
-    before = set(sys.modules)
-    kept = dict(fetch_package.__dict__)
-    for name in [*before]:
-        if name.startswith((f"{package}.", "curl_cffi.")):
+    # A fresh wesearch is set on loop as it imports.
+    monkeypatch.setattr(sys.modules["loop"], "wesearch", sys.modules["wesearch"])
+    for name in [*sys.modules]:
+        if name.partition(".")[0] == "curl_cffi" or name.startswith("wesearch"):
             monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(sys.modules, "curl_cffi", None)
+    monkeypatch.setattr(sys, "meta_path", [_NoCurlCffi(), *sys.meta_path])
+    before = set(sys.modules)
     try:
-        _ = importlib.reload(fetch_package)
-        hints = typing.get_type_hints(fetch_package.ContentParams)
-        fresh = fetch_package.resolve_transport
-        transport = fresh("curl")
+        from wesearch.fetch import (  # noqa: PLC0415 -- imported anew, without curl_cffi.
+            ContentParams as FreshParams,
+            resolve_transport,
+        )
+
+        hints = typing.get_type_hints(FreshParams)
+        transport = resolve_transport("curl")
     finally:
         for name in set(sys.modules) - before:
             del sys.modules[name]
-        fetch_package.__dict__.clear()
-        fetch_package.__dict__.update(kept)
 
-    assert fresh is not fetch_package.resolve_transport
+    assert FreshParams is not ContentParams
     assert hints
     assert transport == "stdlib"
 
