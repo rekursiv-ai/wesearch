@@ -40,6 +40,7 @@ from zendriver.core.util import free_port
 import asyncio_atexit
 import pytest
 
+from wesearch.chrome import capture
 from wesearch.chrome.capture import chrome_binary
 from wesearch.fetch.challenge import is_shell
 from wesearch.fetch.gate import FileGate, GatePolicy
@@ -49,7 +50,7 @@ from wesearch.fetch.transport.zendriver import BrowserPool, _load
 from wesearch.fetch.types import FetchSession
 from wesearch.lib.posix.systemd import Scoping
 from wesearch.lib.testing.clock_fake import FakeClockLoop
-from wesearch.lib.userdirs import data_dir
+from wesearch.lib.userdirs import chrome_for_testing, data_dir
 from wesearch.types.errors import CloudflareChallengeError, FetchError, GoogleSorryError
 from wesearch.types.params import ignore
 
@@ -84,10 +85,10 @@ def _stub_browser_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     # A string target: `zendriver` names this package's transport module here.
     monkeypatch.setattr("zendriver.core.config.find_executable", find_fake_browser)
     monkeypatch.setattr("zendriver.core.util.free_port", lambda: 4242)
-    monkeypatch.setattr(zendriver, "chrome_binary", lambda: "/fake/chrome")
+    monkeypatch.setattr(capture, "chrome_binary", lambda: "/fake/chrome")
     # The shared fixture keeps the operator's Chrome for Testing findable, which
     # would replace the fake on macOS.
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
     # A systemd host would put ``systemd-run`` ahead of the fake in every launch.
     monkeypatch.setattr(zendriver, "Scoping", partial(Scoping, run=_no_systemd))
 
@@ -102,10 +103,6 @@ _PROFILE = Path("test-profile")
 # Captured at import, before the package's ``offline_dns`` fixture answers every
 # lookup with port 443, which refuses each local DevTools connection.
 _REAL_GETADDRINFO = socket.getaddrinfo
-
-# Captured at import, before ``_stub_browser_discovery`` hides it: the tests of
-# discovery itself, and those that drive a real Chrome, put it back.
-_REAL_CHROME_FOR_TESTING: Final = zendriver._chrome_for_testing
 
 
 @dataclass(slots=True, kw_only=True)
@@ -506,7 +503,11 @@ class _FakeTab:
         timeout: int = 10,  # noqa: ASYNC109 -- mirrors zendriver's Tab API.
     ) -> bool:
         del until, timeout
-        self._is_parsing = False
+        # Chrome answers a read of the page only after the navigation commits, so
+        # its FrameNavigated, which the fake sends after its reply, comes first.
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self._is_parsing = False  # Parsing finished; the full document is up.
         return True
 
     async def get_content(self) -> str:
@@ -1044,10 +1045,10 @@ def chrome_session(tmp_path: Path) -> Generator[FetchSession]:
 
 def _undo_browser_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Point this module's browser stubs back at the real Chrome; skip without one."""
-    monkeypatch.setattr(zendriver, "chrome_binary", chrome_binary)
+    monkeypatch.setattr(capture, "chrome_binary", chrome_binary)
     monkeypatch.setattr("zendriver.core.util.free_port", free_port)
     monkeypatch.setattr("zendriver.core.config.find_executable", find_executable)
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
+    monkeypatch.setattr(capture, "chrome_for_testing", chrome_for_testing)
     _launchable_chrome_or_skip()
     monkeypatch.setattr(socket, "getaddrinfo", _REAL_GETADDRINFO)
 
@@ -1215,17 +1216,17 @@ async def _open_and_read_url(
 
 
 # On macOS only Chrome for Testing: the installed Chrome would take the user's link
-# clicks while the test runs (``zendriver._chrome_for_testing``).
+# clicks while the test runs (``userdirs.chrome_for_testing``).
 def _launchable_chrome_or_skip(*, platform: str = sys.platform) -> None:
     """Skip unless a Chrome this test may launch is installed."""
     if platform == "darwin":
-        if not zendriver._chrome_for_testing():
+        if not chrome_for_testing():
             pytest.skip(
                 "No Chrome for Testing; on macOS the installed Chrome would take the"
                 " user's link clicks. Install one: npx playwright install chromium",
             )
-    elif chrome_binary() is None:
-        pytest.skip("No non-snap Chrome on PATH.")
+    elif capture.chrome_executable(platform=platform) is None:
+        pytest.skip("No Chrome outside snap, and no Chrome for Testing.")
 
 
 def _loopback_or_skip(*addresses: str) -> None:
@@ -2568,7 +2569,7 @@ class _CommitLaterTab(_FakeTab):
     def __init__(
         self,
         *,
-        loader: str | None,
+        loader: str | None = None,
         download: bool = False,
         commit_first: bool = False,
     ) -> None:
@@ -2598,11 +2599,34 @@ class _CommitLaterTab(_FakeTab):
 
 
 @pytest.mark.asyncio
+async def test_request_guard_counts_main_frame_commits_for_whoever_waits() -> None:
+    tab = _CommitLaterTab()
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        assert guard.commits == 0
+        tab.commit("child", parent="main")
+        tab.commit("first")
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert guard.commits == 1  # A child frame's commit is not the page's.
+        waiting = asyncio.create_task(guard.wait_for_commit(after=1))
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert not waiting.done()
+        tab.commit("second")
+        await asyncio.wait_for(waiting, timeout=1)
+        assert guard.commits == 2
+
+
+@pytest.mark.asyncio
 async def test_request_guard_navigation_returns_only_once_chrome_commits_it() -> None:
-    """Measured on Chrome 158: history reads failed from the reply to the commit.
+    """Measured on Chrome 158: history reads failed from the reply to the finish.
 
     Until the commit Chrome's Page domain tracks the new, inactive frame host, and
-    ``Page.getNavigationHistory`` fails with "Not attached to an active page".
+    ``Page.getNavigationHistory`` fails with "Not attached to an active page". This
+    wait covers the reply to the commit; ``page_url`` waits out the rest.
     """
     tab = _CommitLaterTab(loader="next")
     async with zendriver.guard_requests(
@@ -2656,12 +2680,36 @@ async def test_request_guard_navigation_that_never_commits_ends_at_the_deadline(
     assert loop.time() - started < 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("loader", "download"),
+    [(None, False), ("next", True)],
+    ids=["same-document", "download"],
+)
+async def test_request_guard_navigation_that_commits_no_document_returns_at_once(
+    loader: str | None,
+    download: bool,
+) -> None:
+    tab = _CommitLaterTab(loader=loader, download=download)
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        await asyncio.wait_for(guard.navigate("https://public.example/#a"), timeout=1)
+
+
 class _DetachedTab(_CommitLaterTab):
     """Answers a history read as Chrome does between a navigation's reply and commit."""
 
-    def __init__(self, *, message: str = "Not attached to an active page") -> None:
-        super().__init__(loader="next")
+    def __init__(
+        self,
+        *,
+        message: str = "Not attached to an active page",
+        round_trip_error: str = "",
+    ) -> None:
+        super().__init__()
         self.message = message
+        self.round_trip_error = round_trip_error
         self.detached = True
         # Set when the navigation finishes: DevTools then lets a renderer's
         # command through, after it has switched to the committed frame host.
@@ -2674,6 +2722,13 @@ class _DetachedTab(_CommitLaterTab):
         method = _wire(raw).get("method")
         if method == "Runtime.evaluate":
             self.evaluated.append(_wire(raw).get("params"))
+            if error := self.round_trip_error:
+                # Chromium's sequence: the error once. After a crash the old
+                # frame host is live again; a reattach comes at a later
+                # navigation's ready-to-commit, which is still to finish.
+                self.round_trip_error = ""
+                self.detached = not error.startswith("Target crashed")
+                raise ProtocolException({"message": error, "code": -32_000})
             await self.finished.wait()
             self.detached = False
             return None
@@ -2694,7 +2749,7 @@ def _wire(raw: object) -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_page_url_reads_the_committed_entry() -> None:
-    tab = _CommitLaterTab(loader="next")
+    tab = _CommitLaterTab()
     async with zendriver.guard_requests(
         cast(Tab, tab),
         deadline=asyncio.get_running_loop().time() + 1,
@@ -2735,6 +2790,39 @@ async def test_page_url_raises_any_other_protocol_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_page_url_after_a_renderer_crash_raises_rather_than_name_the_page_before() -> (
+    None
+):
+    tab = _DetachedTab(round_trip_error="Target crashed")
+    with pytest.raises(ProtocolException) as error:
+        async with zendriver.guard_requests(
+            cast(Tab, tab),
+            deadline=asyncio.get_running_loop().time() + 1,
+        ) as guard:
+            await guard.page_url()
+    assert str(error.value).startswith("Target crashed")
+    assert tab.evaluated == [{"expression": "0"}]
+
+
+@pytest.mark.asyncio
+async def test_page_url_reads_again_when_a_reattach_caught_its_command() -> None:
+    tab = _DetachedTab(round_trip_error="Inspected target navigated or closed")
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ) as guard:
+        reading = asyncio.create_task(guard.page_url())
+        for _ in range(16):
+            await asyncio.sleep(0)
+        # The second evaluate waits for the navigation the reattach announced.
+        assert len(tab.evaluated) == 2
+        assert not reading.done()
+        tab.finished.set()
+        assert await reading == "https://public.example/"
+    assert tab.evaluated == 2 * [{"expression": "0"}]
+
+
+@pytest.mark.asyncio
 async def test_page_url_waits_no_longer_than_the_deadline() -> None:
     tab = _DetachedTab()
     loop = asyncio.get_running_loop()
@@ -2746,24 +2834,6 @@ async def test_page_url_waits_no_longer_than_the_deadline() -> None:
         ) as guard:
             await guard.page_url()
     assert loop.time() - started < 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("loader", "download"),
-    [(None, False), ("next", True)],
-    ids=["same-document", "download"],
-)
-async def test_request_guard_navigation_that_commits_no_document_returns_at_once(
-    loader: str | None,
-    download: bool,
-) -> None:
-    tab = _CommitLaterTab(loader=loader, download=download)
-    async with zendriver.guard_requests(
-        cast(Tab, tab),
-        deadline=asyncio.get_running_loop().time() + 1,
-    ) as guard:
-        await asyncio.wait_for(guard.navigate("https://public.example/#a"), timeout=1)
 
 
 @pytest.mark.asyncio
@@ -3762,9 +3832,8 @@ def test_load_settle_ignores_child_frame_and_foreign_events() -> None:
             until: str = "interactive",
             timeout: int = 10,
         ) -> bool:
-            del timeout
             self.ready_states.append(until)
-            return True
+            return await super().wait_for_ready_state(until, timeout)
 
         ready_states: ClassVar[list[str]] = []
 
@@ -4573,7 +4642,26 @@ def test_pool_shutdown_runs_close_on_named_thread(
 
     monkeypatch.setattr(pool._loop, "close", record_close)
     pool.shutdown()
-    assert names == ["loop-web-close"]
+    assert names == ["loop-web-close_0"]
+
+
+def test_pool_shutdown_raises_a_failed_loop_close_after_reaping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched = _Launched(stuck=False)
+    monkeypatch.setattr(zendriver, "_launched", [launched])
+    pool = BrowserPool()
+    close = pool._loop.close
+
+    def fail_after_close() -> None:
+        close()
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(pool._loop, "close", fail_after_close)
+    with pytest.raises(RuntimeError, match="close failed"):
+        pool.shutdown(stop_launched=True)
+    # Test teardown reaps here: a Chrome left up starved a sibling suite.
+    assert launched.calls == ["terminate", "wait:5"]
 
 
 def test_pool_shutdown_disconnects_without_stopping_the_shared_chrome() -> None:
@@ -4835,12 +4923,16 @@ def test_no_usable_chrome_is_reported_before_any_launch(
     def popen(*args: object, **kwargs: object) -> object:
         raise AssertionError(f"launched without a usable Chrome: {args} {kwargs}")
 
-    monkeypatch.setattr(zendriver, "chrome_binary", lambda: None)
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: testing)
+    monkeypatch.setattr(capture, "chrome_binary", lambda: None)
+    monkeypatch.setattr(
+        capture,
+        "chrome_for_testing",
+        _finds(Path(testing) if testing else None),
+    )
     monkeypatch.setattr(zendriver, "_devtools_port", _no_port)
     monkeypatch.setattr(subprocess, "Popen", popen)
     if testing:
-        assert zendriver._chrome_executable() == testing
+        assert capture.chrome_executable() == testing
         return
     with pytest.raises(
         zendriver.BrowserUnavailableError,
@@ -4934,8 +5026,8 @@ def test_shared_chrome_starts_in_a_systemd_scope_of_its_own(
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(zendriver, "_port_answers", _answers_on_4242)
     monkeypatch.setattr(zendriver, "_launched", [])
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
-    monkeypatch.setattr(zendriver, "chrome_binary", lambda: "/native/chrome")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
+    monkeypatch.setattr(capture, "chrome_binary", lambda: "/native/chrome")
     monkeypatch.setattr("zendriver.core.util.free_port", lambda: 4242)
 
     zendriver._start_shared_chrome(tmp_path / "profile", headless=True)
@@ -5000,8 +5092,8 @@ def test_shared_chrome_launches_detached_when_no_chrome_answers(
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(zendriver, "_port_answers", answers)
     monkeypatch.setattr(zendriver, "_launched", [])
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
-    monkeypatch.setattr(zendriver, "chrome_binary", lambda: "/native/chrome")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
+    monkeypatch.setattr(capture, "chrome_binary", lambda: "/native/chrome")
     monkeypatch.setattr(os, "getuid", lambda: uid)
 
     assert (
@@ -5063,7 +5155,9 @@ def test_shared_chrome_launches_the_chrome_for_testing_it_finds(
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(zendriver, "_port_answers", partial(int.__eq__, 6789))
     monkeypatch.setattr(zendriver, "_launched", [])
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "/cache/CfT")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(Path("/cache/CfT")))
+    # No installed Chrome: on Linux too, the download is then the one to launch.
+    monkeypatch.setattr(capture, "chrome_binary", lambda: None)
     monkeypatch.setattr("zendriver.core.util.free_port", lambda: 6789)
 
     zendriver._shared_chrome(profile, headless=True)
@@ -5096,7 +5190,7 @@ def test_shared_chrome_waits_for_a_reported_port_to_answer(
         return next(answers)
 
     monkeypatch.setattr(zendriver, "_port_answers", port_answers)
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
     monkeypatch.setattr(time, "sleep", sleeps.append)
     assert zendriver._start_shared_chrome(profile, headless=True) == 4242
     assert sleeps == [0.05]
@@ -5121,7 +5215,7 @@ def test_shared_chrome_waits_for_slow_startup(
     monkeypatch.setattr(zendriver, "_devtools_port", _no_port)
     monkeypatch.setattr(subprocess, "Popen", partial(_popen, process))
     monkeypatch.setattr(zendriver, "_launched", [])
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
 
     def answers(port: int) -> bool:
         assert port == 4242
@@ -5169,7 +5263,7 @@ def test_shared_chrome_reports_a_chrome_that_exits(
     monkeypatch.setattr(zendriver, "_devtools_port", _no_port)
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(zendriver, "_launched", [])
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
     with pytest.raises(zendriver.BrowserUnavailableError) as error:
         zendriver._shared_chrome(tmp_path / "profile", headless=True)
     assert str(error.value) == f"Could not launch Chrome: it exited with code 21{shown}"
@@ -5184,7 +5278,7 @@ def test_shared_chrome_kills_a_chrome_that_never_reports_a_port(
     monkeypatch.setattr(zendriver, "_devtools_port", _no_port)
     monkeypatch.setattr(subprocess, "Popen", partial(_popen, process))
     monkeypatch.setattr(zendriver, "_launched", [])
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
     monkeypatch.setattr(zendriver, "_port_answers", _answers_nowhere)
     monkeypatch.setattr(time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(time, "sleep", _no_sleep)
@@ -5217,7 +5311,7 @@ def test_shared_chrome_does_not_read_a_port_file_for_an_explicit_port(
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(zendriver, "_port_answers", _answers_on_4242)
     monkeypatch.setattr(zendriver, "_launched", [])
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
     monkeypatch.setattr(time, "sleep", sleep)
     assert zendriver._shared_chrome(profile, headless=True) == 4242
     assert sleeps == []
@@ -5233,7 +5327,7 @@ def test_shared_chrome_reports_a_missing_chrome(
 
     monkeypatch.setattr(zendriver, "_devtools_port", _no_port)
     monkeypatch.setattr(subprocess, "Popen", popen)
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
     with pytest.raises(zendriver.BrowserUnavailableError, match="no chrome"):
         zendriver._shared_chrome(tmp_path / "profile", headless=True)
 
@@ -5632,71 +5726,65 @@ def test_devtools_port_without_a_readable_active_port_is_none(
     assert zendriver._devtools_port(profile, proc_root=tmp_path / "proc") is None
 
 
-def _fetch_browser_install(
-    root: Path,
-    build: str,
+_INSTALLED: Final = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+
+@pytest.mark.parametrize(
+    ("platform", "testing", "warned"),
+    [("darwin", "", True), ("darwin", "/cache/CfT", False), ("linux", "", False)],
+    ids=["mac-installed", "mac-cft", "linux"],
+)
+def test_a_launch_on_a_mac_without_chrome_for_testing_warns_of_the_click_capture(
     *,
-    name: str = "Google Chrome for Testing",
-    arch: str = "chrome-mac-arm64",
-) -> Path:
-    """Write a stub browser where the download roots put a real one."""
-    binary = root / build / arch / f"{name}.app" / "Contents" / "MacOS"
-    binary.mkdir(parents=True, exist_ok=True)
-    executable = binary / name
-    _ = executable.write_text("#!/bin/sh\n")
-    return executable
-
-
-@pytest.fixture
-def roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
-    """Point both tools' cache variables at tmp roots, as ``(puppeteer, playwright)``."""
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
-    monkeypatch.setenv("PUPPETEER_CACHE_DIR", str(tmp_path / "puppeteer"))
-    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "ms-playwright"))
-    return tmp_path / "puppeteer" / "chrome", tmp_path / "ms-playwright"
-
-
-@pytest.mark.parametrize("tool", ["puppeteer", "playwright"])
-def test_an_unset_cache_variable_means_the_tools_own_default(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    tool: str,
-) -> None:
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", _REAL_CHROME_FOR_TESTING)
-    monkeypatch.delenv("PUPPETEER_CACHE_DIR", raising=False)
-    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(zendriver, "cache_dir", lambda: tmp_path / "cache")
-    root = (
-        tmp_path / "home" / ".cache" / "puppeteer" / "chrome"
-        if tool == "puppeteer"
-        else tmp_path / "cache" / "ms-playwright"
-    )
-    expected = _fetch_browser_install(root, "chromium-1217")
-    assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
-
-
-@pytest.mark.parametrize(("platform", "warned"), [("darwin", True), ("linux", False)])
-def test_a_mac_without_chrome_for_testing_is_warned_of_the_click_capture(
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     platform: str,
+    testing: str,
     warned: bool,
 ) -> None:
     # The fetch still runs: a miss costs the user's link clicks while Chrome is up,
     # never the fetch, and the warning names the fix.
-    installed = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: "")
-    monkeypatch.setattr(zendriver, "chrome_binary", lambda: installed)
-    with caplog.at_level("WARNING", logger=zendriver.logger.name):
-        assert zendriver._chrome_executable(platform=platform) == installed
+    profile = tmp_path / "profile"
+
+    def popen(args: list[str], **kwargs: object) -> _ChromeProcess:
+        del args, kwargs
+        (profile / "DevToolsActivePort").write_text("6789\n/x\n")
+        return _ChromeProcess()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(zendriver, "_port_answers", partial(int.__eq__, 6789))
+    monkeypatch.setattr(zendriver, "_launched", [])
+    monkeypatch.setattr(
+        capture,
+        "chrome_for_testing",
+        _finds(Path(testing) if testing else None),
+    )
+    monkeypatch.setattr(capture, "chrome_binary", lambda: _INSTALLED)
+    monkeypatch.setattr("zendriver.core.util.free_port", lambda: 6789)
+
+    with caplog.at_level("WARNING", logger=capture.logger.name):
+        zendriver._start_shared_chrome(profile, headless=True, platform=platform)
+
     # It names the Chrome it launched and the command that ends the capture.
     expected = (
-        f"No Chrome for Testing found: launching {installed}, which takes the links"
+        f"No Chrome for Testing found: launching {_INSTALLED}, which takes the links"
         " you open while it runs. Install one: npx playwright install chromium"
     )
     warnings = [record.getMessage() for record in caplog.records]
     assert warnings == ([expected] if warned else [])
+
+
+def test_choosing_the_chrome_to_attach_with_warns_of_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # ``_attach`` and ``_close_chrome`` read it, and launch nothing.
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
+    monkeypatch.setattr(capture, "chrome_binary", lambda: _INSTALLED)
+    with caplog.at_level("WARNING", logger=capture.logger.name):
+        assert capture.chrome_executable() == _INSTALLED
+    assert caplog.records == []
 
 
 @pytest.mark.parametrize(
@@ -5716,8 +5804,17 @@ def test_a_real_chrome_test_never_launches_a_macs_installed_chrome(
     installed: str | None,
     skipped: bool,
 ) -> None:
-    monkeypatch.setattr(zendriver, "_chrome_for_testing", lambda: testing)
-    monkeypatch.setattr(sys.modules[__name__], "chrome_binary", lambda: installed)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "chrome_for_testing",
+        _finds(Path(testing) if testing else None),
+    )
+    monkeypatch.setattr(
+        capture,
+        "chrome_for_testing",
+        _finds(Path(testing) if testing else None),
+    )
+    monkeypatch.setattr(capture, "chrome_binary", lambda: installed)
     if skipped:
         with pytest.raises(pytest.skip.Exception):
             _launchable_chrome_or_skip(platform=platform)
@@ -5725,92 +5822,7 @@ def test_a_real_chrome_test_never_launches_a_macs_installed_chrome(
         _launchable_chrome_or_skip(platform=platform)
 
 
-@pytest.mark.parametrize("platform", ["linux", "win32"])
-def test_non_macos_hosts_need_no_separate_browser(platform: str) -> None:
-    """Linux and Windows keep the ordinary browser -- there is no capture."""
-    assert _REAL_CHROME_FOR_TESTING(platform=platform) == ""
-
-
-def test_no_install_falls_back_to_zendriver(
-    roots: tuple[Path, Path],
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # A miss must cost click capture, never the fetch: "" means "let zendriver
-    # find Chrome".
-    roots[0].mkdir(parents=True)
-    (roots[1] / "ffmpeg-1").mkdir(parents=True)
-    with caplog.at_level("DEBUG", logger=zendriver.logger.name):
-        assert zendriver._chrome_for_testing(platform="darwin") == ""
-    assert caplog.records[-1].message == (
-        "no Chrome for Testing found; falling back to zendriver's Chrome"
-    )
-
-
-def test_a_puppeteer_install_is_found(roots: tuple[Path, Path]) -> None:
-    expected = _fetch_browser_install(roots[0], "mac_arm-147.0.7727.57")
-    assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
-
-
-def test_a_playwright_install_is_found(roots: tuple[Path, Path]) -> None:
-    expected = _fetch_browser_install(roots[1], "chromium-1217")
-    assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
-
-
-def test_a_chromium_app_is_found(roots: tuple[Path, Path]) -> None:
-    expected = _fetch_browser_install(
-        roots[0],
-        "build",
-        name="Chromium",
-        arch="chrome-mac-x64",
-    )
-    assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
-
-
-def test_the_newest_build_wins(roots: tuple[Path, Path]) -> None:
-    # Builds accumulate across upgrades; a stale one eventually cannot read a
-    # profile the current browser wrote.
-    _ = _fetch_browser_install(roots[0], "mac_arm-131.0.6778.85")
-    newest = _fetch_browser_install(roots[0], "mac_arm-147.0.7727.57")
-    assert zendriver._chrome_for_testing(platform="darwin") == str(newest)
-
-
-@pytest.mark.parametrize(
-    ("older", "newer"),
-    [
-        ("mac_arm-99.0.4844.51", "mac_arm-100.0.4896.60"),
-        ("chromium-999", "chromium-1000"),
-        ("alpha", "beta"),
-    ],
-)
-def test_build_order_is_numeric_then_by_name(
-    roots: tuple[Path, Path],
-    older: str,
-    newer: str,
-) -> None:
-    # Text comparison ranks "99" above "100", which silently pins fetches to
-    # the older browser at every version rollover past a digit boundary; names
-    # without digits must still order deterministically.
-    _ = _fetch_browser_install(roots[0], older)
-    expected = _fetch_browser_install(roots[0], newer)
-    assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
-
-
-def test_a_directory_without_the_binary_is_skipped(roots: tuple[Path, Path]) -> None:
-    # Playwright's roots include ``ffmpeg-*`` and other non-browser payloads.
-    (roots[1] / "ffmpeg-1011").mkdir(parents=True)
-    expected = _fetch_browser_install(roots[1], "chromium-1217")
-    assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
-
-
-def test_an_intel_download_is_found(roots: tuple[Path, Path]) -> None:
-    # Runnable under Rosetta on Apple silicon, so keying discovery to the host
-    # arch would skip a usable one.
-    expected = _fetch_browser_install(
-        roots[0],
-        "mac-147.0.7727.57",
-        arch="chrome-mac-x64",
-    )
-    assert zendriver._chrome_for_testing(platform="darwin") == str(expected)
+# -- open_window, _watch_window, _close_chrome -------------------------------
 
 
 def test_open_window_requests_shared_headed_mode(
@@ -5864,6 +5876,34 @@ def test_open_window_requests_shared_headed_mode(
     ]
     assert browser.stop_calls == 0
     assert runner.shutdowns == 1
+
+
+def test_open_window_keeps_the_interrupt_when_its_shutdown_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    browser = _FakeBrowser()
+    monkeypatch.setattr(browser, "config", SimpleNamespace(port=7777), raising=False)
+    failed = RuntimeError("close failed")
+    pool = Mock(
+        spec=BrowserPool,
+        mode=AsyncMock(return_value=(False, False)),
+        browser=AsyncMock(return_value=browser),
+        run=_RunningPool(browser).run,
+        shutdown=Mock(side_effect=failed),
+    )
+    interrupted = KeyboardInterrupt()
+    monkeypatch.setattr(zendriver, "BrowserPool", lambda: pool)
+    monkeypatch.setattr(zendriver, "_watch_window", AsyncMock(side_effect=interrupted))
+    monkeypatch.setattr(zendriver, "_close_chrome", AsyncMock(return_value=None))
+    with pytest.raises(KeyboardInterrupt) as raised:
+        zendriver.open_window("about:blank", profile_dir=tmp_path, gate=FileGate())
+    assert raised.value is interrupted
+    [record] = caplog.records
+    assert record.getMessage() == "browser pool shutdown failed during interruption"
+    assert isinstance(record.exc_info, tuple)
+    assert record.exc_info[1] is failed
 
 
 @pytest.mark.parametrize("stop", ["normal", "raises", "hangs"])
@@ -6473,6 +6513,16 @@ def _cited_lines(package: Path) -> list[str]:
         for match in [citation.search(line)]
         if match is not None
     ]
+
+
+def _finds(chrome: Path | None) -> Callable[..., Path | None]:
+    """Stand in for ``chrome_for_testing``: ``chrome`` on any platform."""
+
+    def found(*, platform: str | None = None) -> Path | None:
+        del platform
+        return chrome
+
+    return found
 
 
 if __name__ == "__main__":
