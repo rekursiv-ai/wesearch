@@ -12,6 +12,7 @@ see what a fetch saw, clear a block, or log in.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from html import unescape
 from pathlib import Path
 from types import MappingProxyType
@@ -34,7 +35,7 @@ import time
 
 from treekle import from_plain
 
-from wesearch.chrome.capture import chrome_binary
+from wesearch.chrome.capture import chrome_executable, chrome_to_launch
 from wesearch.fetch.challenge import (
     classify_challenge,
     classify_http_error,
@@ -46,7 +47,6 @@ from wesearch.fetch.gate import challenged_urls, clear_host
 from wesearch.fetch.session import default_session
 from wesearch.fetch.types import FetchSession
 from wesearch.lib.posix.systemd import Scoping
-from wesearch.lib.userdirs import cache_dir
 from wesearch.types.errors import FetchError
 from wesearch.types.params import ignore, no_cookies
 
@@ -204,8 +204,9 @@ async def guard_requests(
 
     Args:
       tab: Tab whose actions the caller serializes.
-      deadline: Absolute event-loop deadline for request replies and for the
-        commit of a :meth:`_RequestGuard.navigate`.
+      deadline: Absolute event-loop deadline for request replies, for the
+        commit of a :meth:`_RequestGuard.navigate`, and for
+        :meth:`_RequestGuard.page_url`.
       allow_private_hosts: Permit private addresses through the shared host policy.
       headers: Credentials to inject only on the initial URL's origin.
       initial_url: Original navigation URL, never inferred from event order.
@@ -219,8 +220,8 @@ async def guard_requests(
 
     Raises:
       ValueError: A request violates the shared host policy.
-      TimeoutError: Request replies, a navigation's commit, or bounded cleanup
-        exceed their deadline.
+      TimeoutError: Request replies, a navigation's commit, a page-URL read, or
+        bounded cleanup exceed their deadline.
 
     """
     guard = _RequestGuard(
@@ -358,23 +359,18 @@ def open_window(url: str, *, profile_dir: Path, gate: Gate) -> None:
     """
     pool = BrowserPool()
     try:
-        pool.run(pool.mode(profile_dir, headless=False, restart=True))
-        browser = pool.run(pool.browser(profile_dir, headless=False))
+        _show_window(pool, url, profile_dir=profile_dir, gate=gate)
+    except BaseException:
+        # A failed shutdown must not replace the error that ended the window.
         try:
-            visited = pool.run(_watch_window(url, browser, gate=gate))
-        except BaseException:
-            try:
-                port = browser.config.port
-                assert isinstance(port, int)
-                pool.run(_close_chrome(port, profile_dir=profile_dir), timeout_sec=30)
-            except Exception:
-                logger.warning("browser stop failed during interruption", exc_info=True)
-            raise
-        # Again at close: an agent may have relocked a site meanwhile.
-        for host in visited:
-            clear_host(host, gate=gate)
-    finally:
-        pool.shutdown()
+            pool.shutdown()
+        except Exception:
+            logger.warning(
+                "browser pool shutdown failed during interruption",
+                exc_info=True,
+            )
+        raise
+    pool.shutdown()
 
 
 class BrowserPool:
@@ -547,18 +543,24 @@ class BrowserPool:
           stop_launched: Also stop every Chrome this process launched, though
             other processes may use it; for test teardown.
 
+        Raises:
+          Exception: The loop's close failed, raised after every launched Chrome
+            was stopped.
+
         """
-        if not self._loop.is_closed():
-            self._close_loop(budget_sec=budget_sec)
-        while stop_launched and _launched:
-            process = _launched.pop()
-            with contextlib.suppress(OSError):
-                process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        try:
+            if not self._loop.is_closed():
+                self._close_loop(budget_sec=budget_sec)
+        finally:
+            while stop_launched and _launched:
+                process = _launched.pop()
+                with contextlib.suppress(OSError):
+                    process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
     def _close_loop(self, *, budget_sec: float) -> None:
         """Disconnect every browser within ``budget_sec``, then stop the loop thread."""
@@ -592,11 +594,14 @@ class BrowserPool:
         self._thread.join()
         # Zendriver's asyncio_atexit makes ``close`` run the loop, which fails on
         # a thread with a loop of its own running, as a caller's often has.
-        with asyncio.Runner(loop_factory=lambda: self._loop) as runner:
-            closer = threading.Thread(target=runner.close, name="loop-web-close")
-            closer.start()
-            closer.join()
-        self._tab_locks.clear()
+        try:
+            with (
+                asyncio.Runner(loop_factory=lambda: self._loop) as runner,
+                ThreadPoolExecutor(thread_name_prefix="loop-web-close") as closer,
+            ):
+                closer.submit(runner.close).result()
+        finally:
+            self._tab_locks.clear()
 
     async def _freeze_live(self, browser: zendriver.Browser) -> None:
         """Freeze every tab this process left running, seen or not."""
@@ -935,7 +940,7 @@ def _port_answers(port: int) -> bool:
 # `zendriver` hides a headless Chrome's ``HeadlessChrome`` token, and keeps its client
 # hints, only on a connection whose config says headless; attached without, every page
 # and request names the browser headless. The executable is passed because zendriver
-# otherwise searches for one even to attach.
+# otherwise searches for one even to attach; attaching launches nothing.
 async def _attach(port: int, *, profile_dir: Path) -> zendriver.Browser:
     """Connect to the Chrome on DevTools ``port``, which runs on ``profile_dir``."""
     return await zendriver.start(
@@ -943,7 +948,7 @@ async def _attach(port: int, *, profile_dir: Path) -> zendriver.Browser:
         port=port,
         headless=await _read_mode(port),
         user_data_dir=profile_dir,
-        browser_executable_path=_chrome_executable(),
+        browser_executable_path=chrome_executable(),
         browser_connection_timeout=0.5,
         browser_connection_max_tries=6,
     )
@@ -961,70 +966,23 @@ async def _close_chrome(port: int, *, profile_dir: Path) -> None:
     raise BrowserUnavailableError(f"Chrome on DevTools port {port} did not close.")
 
 
-# A Mac without Chrome for Testing still fetches, in the installed Chrome: refusing
-# would drop every fetch that needs a browser, where this costs the user's link clicks
-# while that Chrome runs, which the warning names along with the fix.
-def _chrome_executable(*, platform: str = sys.platform) -> str:
-    """Return the Chrome to launch, which honors the profile it is given."""
-    testing = _chrome_for_testing()
-    if testing:
-        return testing
-    executable = chrome_binary()
-    if executable is None:
-        raise BrowserUnavailableError(
-            "No Chrome found; install Google Chrome or a non-snap Chromium.",
-        )
-    if platform == "darwin":
-        logger.warning(
-            "No Chrome for Testing found: launching %s, which takes the links you"
-            " open while it runs. Install one: npx playwright install chromium",
-            executable,
-        )
-    return executable
-
-
-# On macOS a headless Chrome from the installed bundle receives, and drops, every link
-# the user opens. Only another bundle id avoids it, and re-signing a copy gets it
-# killed, so use a Chrome for Testing that Puppeteer or Playwright downloaded.
-def _chrome_for_testing(*, platform: str = sys.platform) -> str:
-    """Return a Chrome that will not capture the user's link clicks, or ``""``."""
-    if platform != "darwin":
-        return ""
-    # Each tool's own variable first, as it reads it: tests pin both to the
-    # operator's caches, which their tmp ``HOME`` would hide.
-    roots = (
-        # Puppeteer uses ~/.cache on every platform, macOS included.
-        Path(
-            os.environ.get("PUPPETEER_CACHE_DIR")
-            or Path.home()
-            / ".cache"
-            / "puppeteer",  # house-ignore[xdg-literal] -- Puppeteer's own fixed cache path, not ours (AGENTS.md rule 3).
-        )
-        / "chrome",
-        Path(
-            os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or cache_dir() / "ms-playwright",
-        ),
-    )
-    for root in roots:
-        if not root.is_dir():
-            continue
-        # Newest first, by number: as text, version 99 ranks above 100.
-        for build in sorted(
-            root.iterdir(),
-            key=lambda b: ([int(m[0]) for m in re.finditer(r"\d+", b.name)], b.name),
-            reverse=True,
-        ):
-            # Both arches: Rosetta runs x64 on Apple silicon.
-            for arch in ("chrome-mac-arm64", "chrome-mac-x64"):
-                for app, stem in (
-                    ("Google Chrome for Testing.app", "Google Chrome for Testing"),
-                    ("Chromium.app", "Chromium"),
-                ):
-                    candidate = build / arch / app / "Contents" / "MacOS" / stem
-                    if candidate.is_file():
-                        return str(candidate)
-    logger.debug("no Chrome for Testing found; falling back to zendriver's Chrome")
-    return ""
+def _show_window(pool: BrowserPool, url: str, *, profile_dir: Path, gate: Gate) -> None:
+    """Run :func:`open_window` on ``pool``; stop its Chrome if interrupted."""
+    pool.run(pool.mode(profile_dir, headless=False, restart=True))
+    browser = pool.run(pool.browser(profile_dir, headless=False))
+    try:
+        visited = pool.run(_watch_window(url, browser, gate=gate))
+    except BaseException:
+        try:
+            port = browser.config.port
+            assert isinstance(port, int)
+            pool.run(_close_chrome(port, profile_dir=profile_dir), timeout_sec=30)
+        except Exception:
+            logger.warning("browser stop failed during interruption", exc_info=True)
+        raise
+    # Again at close: an agent may have relocked a site meanwhile.
+    for host in visited:
+        clear_host(host, gate=gate)
 
 
 async def _watch_window(
@@ -1160,11 +1118,16 @@ def _start_shared_chrome(
     headless: bool,
     restore_session: bool = False,
     error_lines: int = 2,
+    platform: str = sys.platform,
 ) -> int:
     """Launch Chrome while the caller holds the profile launch lock."""
     profile_dir.mkdir(parents=True, exist_ok=True)
     (profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
-    executable = _chrome_executable()
+    executable = chrome_to_launch(platform=platform)
+    if executable is None:
+        raise BrowserUnavailableError(
+            "No Chrome found; install Google Chrome or a non-snap Chromium.",
+        )
     port = util.free_port()
     config = zendriver.Config(
         port=port,
@@ -1326,7 +1289,9 @@ class _RequestGuard:
         # its error page's included (~25ms later). Until the commit its Page domain
         # tracks the new frame host, still inactive, so Page.getNavigationHistory
         # fails with "Not attached to an active page". A same-document navigation,
-        # a download, or ERR_ABORTED (a 204) commits no document.
+        # a download, or ERR_ABORTED (a 204) commits no document. The commit does
+        # not end the failures: until the navigation finishes a read can still
+        # fail, which ``page_url`` waits out.
         if (
             loader_id is not None
             and download in (None, False)
@@ -1373,14 +1338,16 @@ class _RequestGuard:
         While any navigation is between ready-to-commit and finished, one the
         page started itself included (a self-redirect: 30 of 30 runs, measured),
         Chrome answers "Not attached to an active page", even just after the
-        commit's event. The read then waits for the navigation to finish and
-        reads again.
+        commit's event. :meth:`navigate` waits for the commit; this read then
+        waits for the navigation to finish and reads again; a crashed renderer's
+        error is raised.
 
         Returns:
           url: The current history entry's URL.
 
         Raises:
           TimeoutError: The navigation did not finish before the deadline.
+          ProtocolException: Any other error, or the new document's renderer crashed.
 
         """
         async with asyncio.timeout_at(self._deadline):
@@ -1390,15 +1357,24 @@ class _RequestGuard:
                         zendriver.cdp.page.get_navigation_history(),
                     )
                 except connection.ProtocolException as error:
-                    if not str(cast(str | None, error.message)).startswith(
-                        "Not attached to an active page",
-                    ):
+                    # Its text starts with Chrome's message.
+                    if not str(error).startswith("Not attached to an active page"):
                         raise
                     # DevTools holds a renderer's command until the navigation
                     # finishes, and switches to the committed frame host before
                     # it lets the command through: the reply is that switch.
-                    with contextlib.suppress(connection.ProtocolException):
+                    try:
                         await self._tab.send(zendriver.cdp.runtime.evaluate("0"))
+                    except connection.ProtocolException as failed:
+                        # Chrome sends "Target crashed" once, when the old
+                        # frame host is live again after the new document's
+                        # renderer crashed: reading again would name the page
+                        # before (in ``_load``, ``_AGENT_TAB``), not the one
+                        # loaded. Any other failure (a command a later
+                        # navigation's reattach caught in flight, at its
+                        # ready-to-commit) reads again, which waits for it.
+                        if str(failed).startswith("Target crashed"):
+                            raise
                     continue
                 return entries[index].url
 

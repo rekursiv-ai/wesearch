@@ -9,7 +9,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import logging
 import shutil
+import sys
+
+from wesearch.lib.userdirs import chrome_for_testing
 
 
 if TYPE_CHECKING:
@@ -20,7 +24,9 @@ else:
     config = lazy_import("zendriver.core.config")
 
 
-__all__ = ["chrome_binary"]
+__all__ = ["chrome_binary", "chrome_executable", "chrome_to_launch"]
+
+logger = logging.getLogger(__name__)
 
 
 def chrome_binary() -> str | None:
@@ -52,6 +58,45 @@ def chrome_binary() -> str | None:
     except FileNotFoundError:
         return None
     return None if _snap_confined(installed) else installed
+
+
+# On macOS a running Google Chrome, headless or not, gets every link the user opens;
+# Chrome for Testing is another app, so it comes first there. Linux and Windows hand
+# a link to the Chrome on the user's own profile (Chromium
+# ``process_singleton_posix.cc:768``, ``chrome_process_finder.cc:37-40``), so the
+# installed Chrome comes first, and a download serves a host with none (a snap only).
+def chrome_executable(*, platform: str | None = None) -> str | None:
+    """Return the Chrome to launch, or ``None``; Chrome for Testing first on macOS."""
+    testing = chrome_for_testing(platform=platform)
+    if (platform or sys.platform) == "darwin" and testing:
+        return str(testing)
+    return chrome_binary() or (str(testing) if testing else None)
+
+
+# A Mac without Chrome for Testing still launches the installed Chrome: refusing
+# would drop the work, where this costs the user's link clicks while it runs.
+def chrome_to_launch(*, platform: str | None = None) -> str | None:
+    """Return :func:`chrome_executable`, warning when it takes a Mac's link clicks.
+
+    Args:
+      platform: ``sys.platform`` string; ``None`` reads it at call time.
+
+    Returns:
+      executable: The Chrome to launch, or ``None`` when there is none.
+
+    """
+    executable = chrome_executable(platform=platform)
+    if (
+        executable is not None
+        and (platform or sys.platform) == "darwin"
+        and chrome_for_testing(platform=platform) is None
+    ):
+        logger.warning(
+            "No Chrome for Testing found: launching %s, which takes the links you"
+            " open while it runs. Install one: npx playwright install chromium",
+            executable,
+        )
+    return executable
 
 
 # The byte scan catches Ubuntu's ``/usr/bin/chromium-browser`` shell wrapper,

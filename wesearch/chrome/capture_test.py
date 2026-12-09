@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import os
@@ -16,6 +18,10 @@ import pytest
 
 from wesearch.chrome import capture
 from wesearch.chrome.capture import _snap_confined, chrome_binary
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _missing_chrome(browser: str) -> str:
@@ -211,6 +217,173 @@ class TestChromeBinary:
 
         with patch.object(shutil, "which", only_native):
             assert chrome_binary() == "google-chrome"
+
+
+_INSTALLED = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+
+@pytest.mark.parametrize(
+    ("platform", "testing", "installed", "expected"),
+    [
+        ("darwin", Path("/cache/CfT"), _INSTALLED, "/cache/CfT"),
+        ("darwin", None, _INSTALLED, _INSTALLED),
+        ("darwin", None, None, None),
+        ("linux", Path("/cache/CfT"), "google-chrome", "google-chrome"),
+        ("linux", Path("/cache/CfT"), None, "/cache/CfT"),
+        ("linux", None, None, None),
+    ],
+    ids=[
+        "mac-testing-first",
+        "mac-installed",
+        "mac-none",
+        "linux-installed-first",
+        "linux-testing-without-chrome",
+        "linux-none",
+    ],
+)
+def test_chrome_executable_prefers_chrome_for_testing_on_macos_alone(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    testing: Path | None,
+    installed: str | None,
+    expected: str | None,
+) -> None:
+    asked: list[str | None] = []
+
+    def found(*, platform: str | None = None) -> Path | None:
+        asked.append(platform)
+        return testing
+
+    monkeypatch.setattr(capture, "chrome_for_testing", found)
+    monkeypatch.setattr(capture, "chrome_binary", lambda: installed)
+    assert capture.chrome_executable(platform=platform) == expected
+    assert asked == [platform]
+
+
+@pytest.mark.parametrize(
+    ("platform", "testing", "installed", "warned"),
+    [
+        ("darwin", None, _INSTALLED, True),
+        ("darwin", Path("/cache/CfT"), _INSTALLED, False),
+        ("darwin", None, None, False),
+        ("linux", None, "google-chrome", False),
+    ],
+    ids=["mac-installed", "mac-testing", "mac-none", "linux"],
+)
+def test_a_launch_of_a_macs_installed_chrome_warns_of_the_click_capture(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    platform: str,
+    testing: Path | None,
+    installed: str | None,
+    warned: bool,
+) -> None:
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(testing))
+    monkeypatch.setattr(capture, "chrome_binary", lambda: installed)
+
+    with caplog.at_level("WARNING", logger=capture.logger.name):
+        chosen = capture.chrome_to_launch(platform=platform)
+
+    assert chosen == (str(testing) if testing else installed)
+    # It names the Chrome it launches and the command that ends the capture.
+    assert [record.getMessage() for record in caplog.records] == (
+        [
+            (
+                f"No Chrome for Testing found: launching {installed}, which takes the"
+                " links you open while it runs. Install one: npx playwright install"
+                " chromium"
+            ),
+        ]
+        if warned
+        else []
+    )
+
+
+def test_chrome_to_launch_reads_the_platform_at_call_time(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(capture, "chrome_for_testing", _finds(None))
+    monkeypatch.setattr(capture, "chrome_binary", lambda: _INSTALLED)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with caplog.at_level("WARNING", logger=capture.logger.name):
+        assert capture.chrome_to_launch() == _INSTALLED
+    assert len(caplog.records) == 1
+
+
+def _finds(chrome: Path | None) -> Callable[..., Path | None]:
+    """Stand in for ``chrome_for_testing``: ``chrome`` on any platform."""
+
+    def found(*, platform: str | None = None) -> Path | None:
+        del platform
+        return chrome
+
+    return found
+
+
+# Off macOS: the installed Chrome, else a download. chrome.mjs, the JS copy craftax's
+# viewer checks launch with, is tested on the same cases; keep the two lists the same.
+@pytest.mark.parametrize(
+    ("launchers", "download", "expected"),
+    [
+        ({"google-chrome": "plain"}, False, "google-chrome"),
+        ({"google-chrome": "plain"}, True, "google-chrome"),
+        ({}, True, "download"),
+        ({"chromium": "snap"}, True, "download"),
+        (
+            {"chromium": "plain", "google-chrome-stable": "plain"},
+            True,
+            "google-chrome-stable",
+        ),
+        # Executable but unreadable: no snap it can tell, so a launcher.
+        ({"chromium": "unreadable"}, True, "chromium"),
+    ],
+    ids=[
+        "installed",
+        "installed-first",
+        "download",
+        "snap-then-download",
+        "name-order",
+        "unreadable",
+    ],
+)
+def test_chrome_executable_off_macos(
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launchers: dict[str, str],
+    download: bool,
+    expected: str,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, kind in launchers.items():
+        launcher = bin_dir / name
+        launcher.write_text(
+            "#!/bin/sh\n" + ('exec snap run chromium "$@"\n' if kind == "snap" else ""),
+        )
+        launcher.chmod(0o111 if kind == "unreadable" else 0o755)
+    browsers = tmp_path / "ms-playwright"
+    downloaded = browsers / "chromium-1217" / "chrome-linux64" / "chrome"
+    if download:
+        downloaded.parent.mkdir(parents=True)
+        _ = downloaded.write_text("#!/bin/sh\n")
+    chrome = str(downloaded) if expected == "download" else expected
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
+    monkeypatch.setenv("PUPPETEER_CACHE_DIR", str(tmp_path / "puppeteer"))
+    # Zendriver's own search would find the host's Chrome.
+    monkeypatch.setattr("zendriver.core.config.find_executable", _no_chrome)
+    monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(machine="x86_64"))
+
+    assert capture.chrome_executable(platform="linux") == chrome
+
+
+def _no_chrome(browser: str) -> str:
+    """Stand in for zendriver's search on a host with no Chrome."""
+    raise FileNotFoundError(browser)
 
 
 if __name__ == "__main__":
