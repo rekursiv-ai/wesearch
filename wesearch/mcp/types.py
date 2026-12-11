@@ -34,7 +34,7 @@ class BrowserParamsSchema(Schema):
     action = Field[BrowserAction](
         annotation=BrowserAction,
         required=True,
-        description="List tabs, open, navigate, inspect, click, fill, press, scroll down one screen and inspect, screenshot, close, or report/change Chrome mode.",
+        description="List tabs, open, navigate, inspect, click, fill, press, drag (press, move, release), scroll down one screen and inspect, screenshot, close, or report/change Chrome mode.",
     )
     tab_id = Field[str](
         annotation=str,
@@ -49,7 +49,7 @@ class BrowserParamsSchema(Schema):
     selector = Field[str](
         annotation=str,
         default="",
-        description="CSS selector: the one control for click/fill/press; for inspect/scroll, return only each match's numbered text (e.g. 'article'), not the whole page and its controls.",
+        description="CSS selector: the one control for click/fill/press, or to press for drag; for inspect/scroll, return only each match's numbered text (e.g. 'article'), not the whole page and its controls.",
     )
     text = Field[str](
         annotation=str,
@@ -60,6 +60,21 @@ class BrowserParamsSchema(Schema):
         annotation=str,
         default="",
         description="Enter, Tab, Escape, Backspace, Delete, or an Arrow key for press.",
+    )
+    to_selector = Field[str](
+        annotation=str,
+        default="",
+        description="For drag: CSS selector of the one control to release on, at its center; omit to release relative to the pressed control.",
+    )
+    dx = Field[float](
+        annotation=float,
+        default=0,
+        description="For drag: CSS pixels right of the release center (negative is left); e.g. a slider's track width.",
+    )
+    dy = Field[float](
+        annotation=float,
+        default=0,
+        description="For drag: CSS pixels below the release center (negative is up).",
     )
     mode = Field[BrowserMode](
         annotation=BrowserMode,

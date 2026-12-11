@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 import asyncio
 import base64
+import re
 import shutil
 
 from treekle import from_plain
 from zendriver.cdp import page, target
+from zendriver.cdp.input_ import DragData, DragIntercepted
 from zendriver.cdp.page import DomContentEventFired
 from zendriver.core.keys import KeyEvents, SpecialKeys
 
@@ -24,8 +26,27 @@ from wesearch.types.errors import CooldownError, FetchError
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
+    from collections.abc import (
+        AsyncGenerator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Generator,
+    )
     from pathlib import Path
+
+_DRAG_DATA = DragData(items=[], drag_operations_mask=1)
+
+_TAB_REQUIRED = "tab_id is required only for actions on an existing tab."
+_URL_REQUIRED = "url is required only for open/navigate."
+_SELECTOR_REQUIRED = "selector is required for click/fill/press/drag."
+_SELECTOR_ACCEPTED = (
+    "selector is accepted only for click/fill/press/drag/inspect/scroll."
+)
+_ONLY_DRAG = "to_selector, dx or dy is required only for drag."
+_ONLY_MODE = "mode and restart are accepted only for mode."
+_ONLY_SEARCH = "pattern is accepted only for inspect/scroll."
+_BOUNDS = "max_chars and timeout_sec must be positive and finite."
 
 
 class _Element:
@@ -68,6 +89,13 @@ class _Tab:
         self.image = base64.b64encode(b"png-image").decode()
         self.commands: list[dict[str, object]] = []
         self.clicks: list[tuple[float, float]] = []
+        self.slot = _Element()
+        self.slot.center = (240.0, 37.5)
+        self.slot_matches = 1
+        self.pointer: list[tuple[str, float, float]] = []
+        self.intercepts: list[object] = []
+        self.draggable = False
+        self.drag_handlers: list[Callable[..., Awaitable[None]]] = []
         self.scrolls = 0
         self.matched: list[str] = ["first post\nline two", "second post"]
         self.navigation_error = ""
@@ -88,6 +116,16 @@ class _Tab:
     async def mouse_click(self, x: float, y: float) -> None:
         self.clicks.append((x, y))
 
+    async def mouse_move(self, x: float, y: float, *, steps: int) -> None:
+        assert steps == 1
+        self.pointer.append(("move", x, y))
+
+    async def mouse_down(self, x: float, y: float) -> None:
+        self.pointer.append(("down", x, y))
+
+    async def mouse_up(self, x: float, y: float) -> None:
+        self.pointer.append(("up", x, y))
+
     async def evaluate(self, expression: str, *, await_promise: bool = False) -> object:
         if expression == "document.readyState":
             return self.ready_state if self.ready else "loading"
@@ -103,6 +141,9 @@ class _Tab:
         return self.snapshot
 
     def add_handler(self, event_type: object, handler: Callable[..., object]) -> None:
+        if event_type is DragIntercepted:
+            self.drag_handlers.append(cast("Callable[..., Awaitable[None]]", handler))
+            return
         assert event_type is DomContentEventFired
         self.ready_handlers.append(handler)
 
@@ -111,10 +152,40 @@ class _Tab:
         event_type: object,
         handler: Callable[..., object],
     ) -> None:
+        if event_type is DragIntercepted:
+            self.drag_handlers.remove(cast("Callable[..., Awaitable[None]]", handler))
+            return
         assert event_type is DomContentEventFired
         self.ready_handlers.remove(handler)
 
+    async def _input(self, payload: dict[str, object]) -> None:
+        """Record pointer input as Chrome takes it; intercept a native drag."""
+        params = from_plain(payload["params"], dict[str, object])
+        if payload["method"] == "Input.setInterceptDrags":
+            self.intercepts.append(params["enabled"])
+            return
+        x, y = from_plain(params["x"], float), from_plain(params["y"], float)
+        if payload["method"] == "Input.dispatchDragEvent":
+            assert params["data"] == _DRAG_DATA.to_json()
+            self.pointer.append((from_plain(params["type"], str), x, y))
+            return
+        # Chrome starts a native drag only for a move naming its held button.
+        assert params == {
+            "type": "mouseMoved",
+            "x": x,
+            "y": y,
+            "button": "left",
+            "buttons": 1,
+        }
+        self.pointer.append(("hold", x, y))
+        if self.draggable and self.intercepts[-1]:
+            self.draggable = False
+            for handler in self.drag_handlers:
+                await handler(DragIntercepted(data=_DRAG_DATA))
+
     async def query_selector_all(self, selector: str) -> list[_Element]:
+        if selector == "#slot":
+            return [self.slot] * self.slot_matches
         assert selector == "#email"
         return [self.element] * self.matches
 
@@ -123,6 +194,11 @@ class _Tab:
         command: Generator[dict[str, object], object, object],
     ) -> tuple[int, list[page.NavigationEntry]] | None:
         payload = next(command)
+        if str(payload["method"]).startswith("Input.") and payload["method"] != (
+            "Input.insertText"
+        ):
+            await self._input(payload)
+            return None
         if payload["method"] != "Page.getNavigationHistory":
             self.commands.append(payload)
             return None
@@ -300,6 +376,11 @@ def driver(
     return pool, session
 
 
+def _whole(message: str) -> str:
+    """Return a pattern matching exactly ``message``; a substring passes a mangled one."""
+    return f"^{re.escape(message)}$"
+
+
 def _unknown_egress(session: FetchSession) -> str:
     del session
     return ""
@@ -342,21 +423,22 @@ def test_mode_refuses_restart_without_explicit_consent(
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "message"),
     [
-        {"action": "tabs", "mode": "headed"},
-        {"action": "tabs", "restart": True},
-        {"action": "mode", "restart": True},
-        {"action": "mode", "tab_id": "existing"},
+        ({"action": "tabs", "mode": "headed"}, _ONLY_MODE),
+        ({"action": "tabs", "restart": True}, _ONLY_MODE),
+        ({"action": "mode", "restart": True}, "restart requires an explicit mode."),
+        ({"action": "mode", "tab_id": "existing"}, _TAB_REQUIRED),
     ],
 )
 def test_mode_arguments_are_action_specific(
     driver: tuple[_Pool, FetchSession],
     arguments: dict[str, object],
+    message: str,
 ) -> None:
     pool, session = driver
     args = from_plain(arguments, _ModeArguments)
-    with pytest.raises(ValueError, match=r"accepted|requires|required"):
+    with pytest.raises(ValueError, match=_whole(message)):
         api.browser(
             args["action"],
             tab_id=args.get("tab_id", ""),
@@ -498,6 +580,145 @@ def test_click_refuses_a_control_with_no_box(
         api.browser("click", tab_id="existing", selector="#email", session=session)
     assert str(caught.value) == "Browser click target is not rendered; inspect again."
     assert not pool.chrome.tabs[0].clicks
+
+
+def test_drag_presses_moves_and_releases_as_real_input(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    """A slider CAPTCHA reads trusted pointer events along a path, not a jump."""
+    pool, session = driver
+    api.browser(
+        "drag",
+        tab_id="existing",
+        selector="#email",
+        to_selector="#slot",
+        session=session,
+    )
+    tab = pool.chrome.tabs[0]
+    assert tab.element.scrolled == 1
+    path = [(40.0 + 8 * i, 12.5 + i) for i in range(1, 26)]
+    assert tab.pointer == [
+        ("move", 40.0, 12.5),
+        ("down", 40.0, 12.5),
+        *(("hold", x, y) for x, y in path),
+        ("up", 240.0, 37.5),
+    ]
+    assert tab.intercepts == [True, False]
+    assert not tab.drag_handlers
+    assert not tab.clicks
+
+
+def test_a_native_drag_is_carried_to_its_drop(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    """Measured live: an HTML5 ``draggable`` swapped only once drag events took over.
+
+    Chrome hands a native drag to the intercept and drops every later mouse
+    move, so the path continues as drag events and ends in a ``drop``.
+    """
+    pool, session = driver
+    tab = pool.chrome.tabs[0]
+    tab.draggable = True
+    api.browser(
+        "drag",
+        tab_id="existing",
+        selector="#email",
+        to_selector="#slot",
+        session=session,
+    )
+    path = [(40.0 + 8 * i, 12.5 + i) for i in range(2, 26)]
+    assert tab.pointer == [
+        ("move", 40.0, 12.5),
+        ("down", 40.0, 12.5),
+        ("hold", 48.0, 13.5),
+        ("dragEnter", *path[0]),
+        *(("dragOver", x, y) for x, y in path),
+        ("drop", 240.0, 37.5),
+        ("up", 240.0, 37.5),
+    ]
+    assert tab.intercepts == [True, False]
+    assert not tab.drag_handlers
+
+
+def test_a_failed_drag_stops_intercepting(
+    driver: tuple[_Pool, FetchSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Left on, the intercept would swallow every later native drag in the tab."""
+    pool, session = driver
+    tab = pool.chrome.tabs[0]
+
+    async def lost(x: float, y: float) -> None:
+        del x, y
+        raise ConnectionError
+
+    monkeypatch.setattr(tab, "mouse_up", lost)
+    with pytest.raises(api.BrowserError, match="drag failed"):
+        api.browser("drag", tab_id="existing", selector="#email", dx=5, session=session)
+    assert tab.intercepts == [True, False]
+    assert not tab.drag_handlers
+
+
+@pytest.mark.parametrize(
+    ("to_selector", "released"),
+    [("#slot", (250.0, 35.5)), ("", (50.0, 10.5))],
+)
+def test_drag_offset_moves_the_release_point(
+    driver: tuple[_Pool, FetchSession],
+    to_selector: str,
+    released: tuple[float, float],
+) -> None:
+    """With no ``to_selector`` the offset is from the pressed control: a slider."""
+    pool, session = driver
+    api.browser(
+        "drag",
+        tab_id="existing",
+        selector="#email",
+        to_selector=to_selector,
+        dx=10,
+        dy=-2,
+        session=session,
+    )
+    assert pool.chrome.tabs[0].pointer[-1] == ("up", *released)
+
+
+@pytest.mark.parametrize("unrendered", ["source", "destination"])
+def test_drag_refuses_a_control_with_no_box(
+    driver: tuple[_Pool, FetchSession],
+    unrendered: str,
+) -> None:
+    pool, session = driver
+    tab = pool.chrome.tabs[0]
+    (tab.element if unrendered == "source" else tab.slot).center = None
+    with pytest.raises(api.BrowserError) as caught:
+        api.browser(
+            "drag",
+            tab_id="existing",
+            selector="#email",
+            to_selector="#slot",
+            session=session,
+        )
+    assert str(caught.value) == "Browser drag target is not rendered; inspect again."
+    assert not tab.pointer
+
+
+@pytest.mark.parametrize("matches", [0, 2])
+def test_drag_destination_must_match_exactly_one_element(
+    driver: tuple[_Pool, FetchSession],
+    matches: int,
+) -> None:
+    pool, session = driver
+    tab = pool.chrome.tabs[0]
+    tab.slot_matches = matches
+    with pytest.raises(api.BrowserError, match="exactly one"):
+        api.browser(
+            "drag",
+            tab_id="existing",
+            selector="#email",
+            to_selector="#slot",
+            session=session,
+        )
+    assert not tab.pointer
 
 
 def test_open_marks_the_tab_as_an_agents(driver: tuple[_Pool, FetchSession]) -> None:
@@ -831,9 +1052,13 @@ def test_a_bad_pattern_is_the_callers_error(driver: tuple[_Pool, FetchSession]) 
 @pytest.mark.parametrize(
     ("action", "extra", "message"),
     [
-        ("click", {"selector": "#email"}, "pattern is accepted only"),
-        ("screenshot", {}, "pattern is accepted only"),
-        ("inspect", {"before": -1}, "at least 0"),
+        ("click", {"selector": "#email"}, _ONLY_SEARCH),
+        ("screenshot", {}, _ONLY_SEARCH),
+        (
+            "inspect",
+            {"before": -1},
+            "before, after, context and max_count must be at least 0.",
+        ),
     ],
 )
 def test_a_search_that_cannot_run_is_refused_before_chrome(
@@ -843,7 +1068,7 @@ def test_a_search_that_cannot_run_is_refused_before_chrome(
     message: str,
 ) -> None:
     pool, session = driver
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=_whole(message)):
         api.browser(
             action,
             tab_id="existing",
@@ -923,40 +1148,82 @@ def test_unknown_target_never_falls_back_to_the_active_tab(
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "message"),
     [
-        {"action": "inspect"},
-        {"action": "open"},
-        {"action": "tabs", "tab_id": "existing"},
-        {"action": "tabs", "url": "https://example.com/"},
-        {"action": "click", "tab_id": "existing"},
-        {"action": "scroll"},
-        {"action": "screenshot", "tab_id": "existing", "selector": "#email"},
-        {
-            "action": "navigate",
-            "tab_id": "existing",
-            "url": "https://example.com/",
-            "selector": "#email",
-        },
-        {
-            "action": "press",
-            "tab_id": "existing",
-            "selector": "#email",
-            "key": "BadKey",
-        },
-        {"action": "inspect", "tab_id": "existing", "text": "payload"},
-        {"action": "tabs", "max_chars": 0},
-        {"action": "tabs", "timeout_sec": 0},
-        {"action": "tabs", "timeout_sec": float("nan")},
+        ({"action": "inspect"}, _TAB_REQUIRED),
+        ({"action": "open"}, _URL_REQUIRED),
+        ({"action": "tabs", "tab_id": "existing"}, _TAB_REQUIRED),
+        ({"action": "tabs", "url": "https://example.com/"}, _URL_REQUIRED),
+        ({"action": "click", "tab_id": "existing"}, _SELECTOR_REQUIRED),
+        ({"action": "fill", "tab_id": "existing"}, _SELECTOR_REQUIRED),
+        ({"action": "press", "tab_id": "existing", "key": "Enter"}, _SELECTOR_REQUIRED),
+        ({"action": "scroll"}, _TAB_REQUIRED),
+        (
+            {"action": "screenshot", "tab_id": "existing", "selector": "#email"},
+            _SELECTOR_ACCEPTED,
+        ),
+        (
+            {
+                "action": "navigate",
+                "tab_id": "existing",
+                "url": "https://example.com/",
+                "selector": "#email",
+            },
+            _SELECTOR_ACCEPTED,
+        ),
+        (
+            {
+                "action": "press",
+                "tab_id": "existing",
+                "selector": "#email",
+                "key": "BadKey",
+            },
+            "key must name a supported key for press only.",
+        ),
+        (
+            {"action": "inspect", "tab_id": "existing", "text": "payload"},
+            "text is accepted only for fill.",
+        ),
+        ({"action": "tabs", "max_chars": 0}, _BOUNDS),
+        ({"action": "tabs", "timeout_sec": 0}, _BOUNDS),
+        ({"action": "tabs", "timeout_sec": float("nan")}, _BOUNDS),
+        (
+            {"action": "drag", "tab_id": "existing", "to_selector": "#slot"},
+            _SELECTOR_REQUIRED,
+        ),
+        ({"action": "drag", "tab_id": "existing", "selector": "#email"}, _ONLY_DRAG),
+        (
+            {
+                "action": "click",
+                "tab_id": "existing",
+                "selector": "#email",
+                "to_selector": "#slot",
+            },
+            _ONLY_DRAG,
+        ),
+        (
+            {"action": "click", "tab_id": "existing", "selector": "#email", "dy": 3},
+            _ONLY_DRAG,
+        ),
+        (
+            {
+                "action": "drag",
+                "tab_id": "existing",
+                "selector": "#email",
+                "dx": float("inf"),
+            },
+            "dx and dy must be finite.",
+        ),
     ],
 )
 def test_invalid_actions_fail_before_browser_attachment(
     driver: tuple[_Pool, FetchSession],
     arguments: dict[str, object],
+    message: str,
 ) -> None:
     pool, session = driver
     args = from_plain(arguments, _Arguments)
-    with pytest.raises(ValueError, match=r"required|accepted|supported|positive"):
+    with pytest.raises(ValueError, match=_whole(message)):
         api.browser(
             args["action"],
             tab_id=args.get("tab_id", ""),
@@ -964,6 +1231,9 @@ def test_invalid_actions_fail_before_browser_attachment(
             selector=args.get("selector", ""),
             text=args.get("text", ""),
             key=args.get("key", ""),
+            to_selector=args.get("to_selector", ""),
+            dx=args.get("dx", 0),
+            dy=args.get("dy", 0),
             max_chars=args.get("max_chars", 20_000),
             timeout_sec=args.get("timeout_sec", 30),
             session=session,
@@ -978,6 +1248,9 @@ class _Arguments(TypedDict):
     selector: NotRequired[str]
     text: NotRequired[str]
     key: NotRequired[str]
+    to_selector: NotRequired[str]
+    dx: NotRequired[float]
+    dy: NotRequired[float]
     max_chars: NotRequired[int]
     timeout_sec: NotRequired[float]
 

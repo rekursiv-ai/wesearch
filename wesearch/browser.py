@@ -65,6 +65,7 @@ BrowserAction = Literal[
     "click",
     "fill",
     "press",
+    "drag",
     "scroll",
     "screenshot",
     "close",
@@ -126,6 +127,9 @@ def browser(
     selector: str = "",
     text: str = "",
     key: str = "",
+    to_selector: str = "",
+    dx: float = 0,
+    dy: float = 0,
     mode: BrowserMode | None = None,
     restart: bool = False,
     max_chars: int = 20_000,
@@ -147,14 +151,19 @@ def browser(
 
     Args:
       action: List tabs, open or navigate a page, inspect it, click or fill a
-        control, press a key, scroll down one screen, capture a screenshot,
-        close a tab, or control mode.
+        control, press a key, drag a control, scroll down one screen, capture a
+        screenshot, close a tab, or control mode.
       tab_id: Stable target id; required except for tabs, open, and mode.
       url: Public HTTP(S) destination; required for open/navigate only.
-      selector: CSS selector; required for click/fill/press. For inspect/scroll,
-        returns each match's numbered text instead of the page and its controls.
+      selector: CSS selector; required for click/fill/press/drag. For
+        inspect/scroll, returns each match's numbered text instead of the page
+        and its controls.
       text: Replacement field contents for fill, including an empty string.
       key: Enter, Tab, Escape, Backspace, Delete, or an Arrow key for press.
+      to_selector: For drag, the one control whose center the drag releases on;
+        omitted releases relative to the pressed control's center.
+      dx: For drag, CSS pixels right of the release center (negative is left).
+      dy: For drag, CSS pixels below the release center (negative is up).
       mode: Headed or headless for the mode action; omitted reports actual mode.
       restart: Permit restarting shared Chrome to change mode. Tabs are restored
         best-effort; target ids and unsaved page state are invalidated.
@@ -185,6 +194,7 @@ def browser(
       FetchError: An HTTP navigation failed.
 
     """
+    drag = _Drag(to_selector=to_selector, dx=dx, dy=dy)
     _validate(
         action,
         tab_id=tab_id,
@@ -192,6 +202,7 @@ def browser(
         selector=selector,
         text=text,
         key=key,
+        drag=drag,
         mode=mode,
         restart=restart,
         max_chars=max_chars,
@@ -236,6 +247,7 @@ def browser(
                     selector=selector,
                     text=text,
                     key=key,
+                    drag=drag,
                     mode=mode,
                     restart=restart,
                     max_chars=max_chars,
@@ -266,6 +278,7 @@ def _validate(
     selector: str,
     text: str,
     key: str,
+    drag: _Drag,
     mode: BrowserMode | None,
     restart: bool,
     max_chars: int,
@@ -285,12 +298,24 @@ def _validate(
         raise ValueError("tab_id is required only for actions on an existing tab.")
     if bool(url) != (action in ("open", "navigate")):
         raise ValueError("url is required only for open/navigate.")
-    if action in ("click", "fill", "press") and not selector:
-        raise ValueError("selector is required for click/fill/press.")
-    if selector and action not in ("click", "fill", "press", "inspect", "scroll"):
+    if action in ("click", "fill", "press", "drag") and not selector:
+        raise ValueError("selector is required for click/fill/press/drag.")
+    if selector and action not in (
+        "click",
+        "fill",
+        "press",
+        "drag",
+        "inspect",
+        "scroll",
+    ):
         raise ValueError(
-            "selector is accepted only for click/fill/press/inspect/scroll.",
+            "selector is accepted only for click/fill/press/drag/inspect/scroll.",
         )
+    moves = bool(drag.to_selector or drag.dx or drag.dy)
+    if moves != (action == "drag"):
+        raise ValueError("to_selector, dx or dy is required only for drag.")
+    if not (math.isfinite(drag.dx) and math.isfinite(drag.dy)):
+        raise ValueError("dx and dy must be finite.")
     if text and action != "fill":
         raise ValueError("text is accepted only for fill.")
     if (action == "press" and key not in get_args(BrowserKey)) or (
@@ -311,6 +336,7 @@ async def _perform(
     selector: str,
     text: str,
     key: str,
+    drag: _Drag,
     mode: BrowserMode | None,
     restart: bool,
     max_chars: int,
@@ -364,8 +390,15 @@ async def _perform(
                 ) as guard:
                     if action in ("open", "navigate"):
                         _ = await guard.navigate(url)
-                    elif action in ("click", "fill", "press"):
-                        await _control(tab, action, selector, text, key)
+                    elif action in ("click", "fill", "press", "drag"):
+                        await _control(
+                            tab,
+                            action,
+                            selector,
+                            text=text,
+                            key=key,
+                            drag=drag,
+                        )
                     elif action == "scroll":
                         await _scroll(tab)
                     await _ready(tab)
@@ -409,30 +442,113 @@ async def _control(
     tab: Tab,
     action: BrowserAction,
     selector: str,
+    *,
     text: str,
     key: str,
+    drag: _Drag,
 ) -> None:
-    elements = await tab.query_selector_all(selector)
-    if len(elements) != 1:
-        raise BrowserError(
-            "Browser selector must match exactly one element; inspect the tab again.",
-        )
-    element = elements[0]
+    element = await _one(tab, selector)
     if action == "click":
-        await _click(tab, element)
+        await element.scroll_into_view()
+        await tab.mouse_click(*await _center(element, action))
     elif action == "fill":
         await _fill(tab, element, text)
+    elif action == "drag":
+        await _drag(tab, element, drag)
     else:
         name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", key).upper()
         await element.send_keys(keys.SpecialKeys[name])
 
 
-async def _click(tab: Tab, element: Element) -> None:
-    await element.scroll_into_view()
+async def _one(tab: Tab, selector: str) -> Element:
+    elements = await tab.query_selector_all(selector)
+    if len(elements) != 1:
+        raise BrowserError(
+            "Browser selector must match exactly one element; inspect the tab again.",
+        )
+    return elements[0]
+
+
+async def _center(element: Element, action: BrowserAction) -> tuple[float, float]:
     position = await element.get_position()
     if position is None:
-        raise BrowserError("Browser click target is not rendered; inspect again.")
-    await tab.mouse_click(*position.center)
+        raise BrowserError(f"Browser {action} target is not rendered; inspect again.")
+    return position.center
+
+
+# A native HTML5 drag Chrome hands to the intercept, and then drops every later mouse
+# move (measured, Chrome 158), so the path continues as drag events and ends in a
+# ``drop``.
+async def _drag(tab: Tab, element: Element, drag: _Drag, *, steps: int = 25) -> None:
+    """Press ``element``, move along a path, release; trusted input, as a hand's."""
+    await element.scroll_into_view()
+    start = await _center(element, "drag")
+    x, y = (
+        await _center(await _one(tab, drag.to_selector), "drag")
+        if drag.to_selector
+        else start
+    )
+    end = (x + drag.dx, y + drag.dy)
+    native = _NativeDrag()
+
+    async def on_drag(event: cdp.input_.DragIntercepted) -> None:
+        native.data = event.data
+
+    register = cast(
+        Callable[[type[object], Callable[..., object]], None],
+        tab.add_handler,
+    )
+    remove = cast(
+        Callable[[type[object], Callable[..., object]], None],
+        tab.remove_handlers,
+    )
+    register(cdp.input_.DragIntercepted, on_drag)
+    await tab.send(cdp.input_.set_intercept_drags(enabled=True))
+    try:
+        await tab.mouse_move(*start, steps=1)
+        await tab.mouse_down(*start)
+        # One jump to the end reads as a script: slider CAPTCHAs check the path.
+        for i in range(1, steps + 1):
+            point = (
+                start[0] + (end[0] - start[0]) * i / steps,
+                start[1] + (end[1] - start[1]) * i / steps,
+            )
+            await _drag_step(tab, point, native=native)
+        if native.data is not None:
+            await tab.send(
+                cdp.input_.dispatch_drag_event("drop", *end, data=native.data),
+            )
+        await tab.mouse_up(*end)
+    finally:
+        await tab.send(cdp.input_.set_intercept_drags(enabled=False))
+        remove(cdp.input_.DragIntercepted, on_drag)
+
+
+async def _drag_step(
+    tab: Tab,
+    point: tuple[float, float],
+    *,
+    native: _NativeDrag,
+) -> None:
+    """Move the held mouse to ``point``, or the native drag once Chrome took it."""
+    if native.data is None:
+        # Chrome starts a native drag only for a move naming its held button;
+        # zendriver's ``mouse_move`` names none.
+        await tab.send(
+            cdp.input_.dispatch_mouse_event(
+                "mouseMoved",
+                *point,
+                button=cdp.input_.MouseButton.LEFT,
+                buttons=1,
+            ),
+        )
+        return
+    if not native.entered:
+        native.entered = True
+        await tab.send(
+            cdp.input_.dispatch_drag_event("dragEnter", *point, data=native.data),
+        )
+    await tab.send(cdp.input_.dispatch_drag_event("dragOver", *point, data=native.data))
 
 
 async def _fill(tab: Tab, element: Element, text: str) -> None:
@@ -593,6 +709,21 @@ async def _live_tabs(chrome: Browser) -> dict[str, BrowserTab]:
         for info in await devtools.send(cdp.target.get_targets())
         if info.type_ == "page"
     }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Drag:
+    to_selector: str
+    dx: float
+    dy: float
+
+
+@dataclass(slots=True, kw_only=True)
+class _NativeDrag:
+    """A native drag Chrome intercepted, set from its event as the drag moves."""
+
+    data: cdp.input_.DragData | None = None
+    entered: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

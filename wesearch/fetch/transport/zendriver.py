@@ -260,6 +260,9 @@ async def guard_requests(
             )
             # After interception: a page an earlier guard froze resumes its timers.
             await tab.send(zendriver.cdp.page.set_web_lifecycle_state("active"))
+            # ``active`` alone leaves a background tab drawing no frame (Chrome 158):
+            # its requestAnimationFrame never fires, and no mouseMoved is answered.
+            await tab.send(zendriver.cdp.emulation.set_focus_emulation_enabled(True))
         yield guard
         await guard.drain()
     finally:

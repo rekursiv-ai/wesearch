@@ -487,6 +487,9 @@ def web_browser(
     selector: str = "",
     text: str = "",
     key: str = "",
+    to_selector: str = "",
+    dx: float = 0,
+    dy: float = 0,
     mode: browser.BrowserMode | None = None,
     restart: bool = False,
     max_chars: int = 20_000,
@@ -517,9 +520,12 @@ def web_browser(
       action: Browser action; see the parameter list below.
       tab_id: Stable tab target id, except for tabs/open/mode.
       url: Public HTTP(S) destination for open/navigate.
-      selector: CSS selector for click/fill/press; scopes inspect/scroll text.
+      selector: CSS selector for click/fill/press/drag; scopes inspect/scroll text.
       text: Replacement field contents for fill; may be sensitive.
       key: Key for press; see the parameter list below.
+      to_selector: Control a drag releases on; see the parameter list below.
+      dx: Drag release offset right, in CSS pixels.
+      dy: Drag release offset down, in CSS pixels.
       mode: Requested headed/headless mode; omit to report actual mode.
       restart: Permit shared Chrome restart for a mode change after user consent.
       max_chars: Maximum inspected text length.
@@ -549,6 +555,9 @@ def web_browser(
         selector=selector,
         text=text,
         key=key,
+        to_selector=to_selector,
+        dx=dx,
+        dy=dy,
         mode=mode,
         restart=restart,
         max_chars=max_chars,
