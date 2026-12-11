@@ -2314,6 +2314,7 @@ class TestBrowserHonorsPrivateHostsPerHop:
         assert methods == [
             "Fetch.enable",
             "Page.setWebLifecycleState",
+            "Emulation.setFocusEmulationEnabled",
             "Page.navigate",
             "Page.getNavigationHistory",
             "Page.setWebLifecycleState",
@@ -3127,10 +3128,30 @@ async def test_a_guarded_page_runs_script_only_while_guarded() -> None:
         if c["method"] != "Fetch.enable"
     ] == [
         ("Page.setWebLifecycleState", {"state": "active"}),
+        ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
         ("Page.setWebLifecycleState", {"state": "frozen"}),
         ("Fetch.disable", {}),
     ]
     assert tab.wire_commands[0]["method"] == "Fetch.enable"
+
+
+@pytest.mark.asyncio
+async def test_a_thawed_page_draws_frames_again() -> None:
+    """Measured live, Chrome 158: a thawed background tab draws no frame.
+
+    ``active`` alone left ``requestAnimationFrame`` unfired, so every
+    ``mouseMoved`` went unanswered and a drag timed out; focus emulation
+    restores frames.
+    """
+    tab = _FakeTab(content="ok", href="")
+    async with zendriver.guard_requests(
+        cast(Tab, tab),
+        deadline=asyncio.get_running_loop().time() + 1,
+    ):
+        methods = [c["method"] for c in tab.wire_commands]
+    assert methods.index("Emulation.setFocusEmulationEnabled") > methods.index(
+        "Page.setWebLifecycleState",
+    )
 
 
 @pytest.mark.asyncio
