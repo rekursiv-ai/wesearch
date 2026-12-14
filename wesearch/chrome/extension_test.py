@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import os
 import secrets
@@ -20,7 +20,7 @@ from wesearch.types.errors import FetchError
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator
+    from collections.abc import Callable, Generator, Iterator, Sequence
 
     from treekle import PlainTree
 
@@ -121,17 +121,17 @@ def readers_end_with_their_test() -> Iterator[None]:
     failure in it then belongs to that test rather than to no test at all.
     """
     yield
-    for thread in threading.enumerate():
-        if thread.name == "wesearch-extension":
-            thread.join(timeout=5)
+    for thread in _readers():
+        thread.join(timeout=5)
 
 
 @pytest.fixture
 def connected() -> Iterator[tuple[extension.ExtensionConnection, _Host]]:
     ours, theirs = socket.socketpair()
     far = _Host(theirs)
-    # Teardown only closes the sockets, which ends the reader as a host hang-up
-    # would: it runs none of the code under test, so cannot fail in its place.
+    # Teardown only hangs up the sockets, which ends the reader as a host
+    # hang-up would: it runs none of the code under test, so cannot fail in
+    # its place.
     with theirs, ours:
         welcomed = threading.Thread(target=far.welcome)
         welcomed.start()
@@ -141,12 +141,62 @@ def connected() -> Iterator[tuple[extension.ExtensionConnection, _Host]]:
             label="agent",
         )
         welcomed.join()
-        threading.Thread(target=far.serve, daemon=True).start()
+        serving = threading.Thread(target=far.serve, daemon=True)
+        serving.start()
         yield connection, far
-        # A shutdown, not a close alone, wakes a thread blocked reading.
-        for sock in (ours, theirs):
-            with suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+        _hang_up((ours, theirs), threads=(serving, *_readers()))
+
+
+def _readers() -> list[threading.Thread]:
+    """Return the running readers of every extension connection."""
+    return [t for t in threading.enumerate() if t.name == "wesearch-extension"]
+
+
+def _hang_up(
+    socks: Sequence[socket.socket],
+    *,
+    threads: Sequence[threading.Thread],
+) -> None:
+    """Wake the ``threads`` reading ``socks``, join them, then close ``socks``."""
+    # A shutdown, not a close alone, wakes a thread blocked reading.
+    for sock in socks:
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+    # Joined before the close: a thread the scheduler has yet to run would
+    # otherwise find its socket closed (EBADF) or its number reused.
+    for thread in threads:
+        thread.join(timeout=5)
+    stuck = [thread.name for thread in threads if thread.is_alive()]
+    assert not stuck, f"Threads did not end at the hang-up: {stuck}"
+    for sock in socks:
+        sock.close()
+
+
+class _LateThread(threading.Thread):
+    """Serves ``far`` only once joined, as if the scheduler started it late."""
+
+    def __init__(self, far: _Host) -> None:
+        super().__init__(target=far.serve, daemon=True)
+        self.joined = threading.Event()
+
+    @override
+    def run(self) -> None:
+        self.joined.wait()
+        super().run()
+
+    @override
+    def join(self, timeout: float | None = None) -> None:
+        self.joined.set()
+        super().join(timeout)
+
+
+def test_a_hang_up_closes_a_socket_only_once_its_thread_is_done() -> None:
+    ours, theirs = socket.socketpair()
+    late = _LateThread(_Host(theirs))
+    late.start()
+    _hang_up((ours, theirs), threads=(late,))
+    assert not late.is_alive()
+    assert theirs.fileno() == -1
 
 
 def test_open_authenticates_with_the_pairing_token(
@@ -445,13 +495,8 @@ def pair() -> Iterator[Callable[..., None]]:
 
     threads: list[threading.Thread] = []
     yield advertise
-    for sock in opened:
-        # A shutdown, not a close alone, wakes a thread blocked in accept.
-        with suppress(OSError):
-            sock.shutdown(socket.SHUT_RDWR)
-        sock.close()
-    for thread in threads:
-        thread.join(timeout=5)
+    # A shutdown also wakes a thread blocked in accept.
+    _hang_up(opened, threads=threads)
 
 
 def _accept(listener: socket.socket, profile: str, opened: list[socket.socket]) -> None:
@@ -461,7 +506,7 @@ def _accept(listener: socket.socket, profile: str, opened: list[socket.socket]) 
         return
     opened.append(conn)
     far = _Host(conn)
-    # The test may close the host's socket before or while it answers.
+    # The test may shut the host's socket down before or while it answers.
     with suppress(OSError):
         far.welcome(profile)
         far.serve()
