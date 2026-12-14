@@ -93,8 +93,12 @@ class Host:
         self._requests: dict[int, str] = {}
         self._ids = itertools.count(1)
         self.pairing: Pairing | None = None
-        self.address = ""
         self._socket_dir: tempfile.TemporaryDirectory[str] | None = None
+        if sys.platform == "darwin":
+            self._socket_dir = tempfile.TemporaryDirectory(prefix="wesearch-")
+            self.address = str(Path(self._socket_dir.name) / "host.sock")
+        else:
+            self.address = f"\0rekursiv-ai-wesearch-{secrets.token_hex(16)}"
         self.tasks: set[asyncio.Task[None]] = set()
         """Session connections being served; :meth:`close` cancels them."""
         self.open_timeout_sec = 10.0
@@ -209,18 +213,17 @@ class Host:
 
     def _hello(self, profile: str, label: str) -> None:
         if self.pairing is not None and profile != self.pairing.profile:
+            # pragma: no mutate[diagnostic-text] start -- Only a person reads it.
             raise bridge.BridgeError("The extension changed its profile id.")
-        if not self.address and sys.platform == "darwin":
-            self._socket_dir = tempfile.TemporaryDirectory(prefix="wesearch-")
-            self.address = str(Path(self._socket_dir.name) / "host.sock")
+            # pragma: no mutate end
         self.pairing = Pairing(
             profile=profile,
             label=label,
-            address=self.address or f"\0rekursiv-ai-wesearch-{secrets.token_hex(16)}",
-            token=self.pairing.token if self.pairing else secrets.token_urlsafe(32),
+            address=self.address,
+            # 32 random bytes, the module's default entropy.
+            token=self.pairing.token if self.pairing else secrets.token_urlsafe(),
             pid=os.getpid(),
         )
-        self.address = self.pairing.address
         bridge.write_pairing(self.pairing)
 
     def _authentic(self, hello: Frame | None, *, peer_uid: int) -> Pairing | None:
@@ -387,16 +390,23 @@ async def run(
     if first is None or first["type"] != "hello":
         raise bridge.BridgeError("The extension must open with a hello.")
     routed = Host(to_extension=to_extension)
+    # The pairing record is advertised only while the socket listens: a session
+    # that reads it never finds the host refusing connections.
     try:
-        await routed.on_extension(first)
-        async with await asyncio.start_unix_server(
+        server = await asyncio.start_unix_server(
             functools.partial(_accept, routed),
             path=routed.address,
-        ):
+        )
+    except OSError:
+        await routed.close()
+        raise
+    async with server:
+        try:
+            await routed.on_extension(first)
             while (frame := await bridge.read_frame(stdin)) is not None:
                 await routed.on_extension(frame)
-    finally:
-        await routed.close()
+        finally:
+            await routed.close()
 
 
 def extension_key() -> str:
@@ -408,7 +418,7 @@ def extension_key() -> str:
 def extension_id(key: str) -> str:
     """Return the id Chrome gives an extension whose manifest holds ``key``."""
     digest = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
-    return "".join(chr(ord("a") + int(digit, 16)) for digit in digest)
+    return digest.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
 
 
 def install(

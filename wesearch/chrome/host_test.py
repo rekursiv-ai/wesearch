@@ -137,7 +137,7 @@ async def test_hello_advertises_the_profile_to_this_user_only(
     assert pairing.profile == _PROFILE
     assert pairing.label == "Work"
     assert pairing.pid == os.getpid()
-    assert len(pairing.token) >= 32
+    assert len(base64.urlsafe_b64decode(pairing.token + "=")) == 32
     directory = (
         Path(os.environ["XDG_STATE_HOME"]) / "rekursiv-ai" / "wesearch" / "chrome"
     ) / "profiles"
@@ -578,6 +578,59 @@ async def test_run_refuses_a_first_frame_that_is_not_a_hello() -> None:
         match=r"^The extension must open with a hello\.$",
     ):
         await host.run(to_host, write)
+
+
+@pytest.mark.asyncio
+async def test_run_advertises_the_profile_only_while_it_listens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reachable: list[bool] = []
+    write, remove = bridge.write_pairing, bridge.remove_pairing
+
+    def reach(address: str) -> None:
+        with socket.socket(socket.AF_UNIX) as probe:
+            reachable.append(probe.connect_ex(address) == 0)
+
+    def advertise(pairing: bridge.Pairing) -> Path:
+        reach(pairing.address)
+        return write(pairing)
+
+    def withdraw(profile: str, *, pid: int) -> None:
+        (pairing,) = bridge.paired_profiles()
+        reach(pairing.address)
+        remove(profile, pid=pid)
+
+    monkeypatch.setattr(bridge, "write_pairing", advertise)
+    monkeypatch.setattr(bridge, "remove_pairing", withdraw)
+    to_host = asyncio.StreamReader()
+    to_host.feed_data(
+        bridge.encode({"type": "hello", "profile": _PROFILE, "label": "Work"}),
+    )
+    to_host.feed_eof()
+    async with asyncio.timeout(2):
+        await host.run(to_host, _Extension().send)
+    assert reachable == [True, True]
+    assert bridge.paired_profiles() == ()
+
+
+@pytest.mark.asyncio
+async def test_run_that_cannot_listen_advertises_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def refuse(*args: object, **kwargs: object) -> asyncio.Server:
+        del args, kwargs
+        raise OSError("Address already in use")
+
+    monkeypatch.setattr(asyncio, "start_unix_server", refuse)
+    to_host = asyncio.StreamReader()
+    to_host.feed_data(
+        bridge.encode({"type": "hello", "profile": _PROFILE, "label": "Work"}),
+    )
+    extension = _Extension()
+    with pytest.raises(OSError, match="already in use"):
+        await host.run(to_host, extension.send)
+    assert bridge.paired_profiles() == ()
+    assert extension.frames.empty()
 
 
 def test_install_registers_the_host_for_the_extension_only(tmp_path: Path) -> None:
