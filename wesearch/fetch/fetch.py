@@ -44,6 +44,7 @@ from wesearch.types.urls import without_userinfo
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from wesearch.chrome import extension
     from wesearch.fetch.transport import zendriver
     from wesearch.fetch.types import Fetch, FetchSession
     from wesearch.types.params import HttpMethod
@@ -51,6 +52,7 @@ else:
     from wrapt import lazy_import
 
     zendriver = lazy_import("wesearch.fetch.transport.zendriver")  # 62ms.
+    extension = lazy_import("wesearch.chrome.extension")  # Imports zendriver's.
 
 
 __all__ = ["egress_ip", "fetch", "resolve_transport"]
@@ -230,7 +232,7 @@ def _fetch_as_profile(
         has_body=params.content.has_body,
         domain=domain,
     )
-    browser = zendriver.fetch_zendriver
+    browser = _browser(session)
     if transport == "curl-then-zendriver":
         # The browser clears blocks curl cannot; anything else it would not help.
         try:
@@ -289,12 +291,7 @@ def _render_shell(
 ) -> bytes:
     """Return the browser's render of ``url`` when it has more text than ``shell``."""
     try:
-        rendered = _send(
-            url,
-            params,
-            transport=zendriver.fetch_zendriver,
-            session=session,
-        )
+        rendered = _send(url, params, transport=_browser(session), session=session)
     except zendriver.BrowserUnavailableError:
         logger.warning(
             "No browser to render %s; keeping its shell.",
@@ -303,6 +300,13 @@ def _render_shell(
         )
         return shell
     return rendered if visible_chars(rendered) > visible_chars(shell) else shell
+
+
+def _browser(session: FetchSession) -> Fetch:
+    """Return the browser transport of the backend ``session`` selects; no other."""
+    if session.browser_backend == "extension":
+        return extension.fetch_extension
+    return zendriver.fetch_zendriver
 
 
 def _send(

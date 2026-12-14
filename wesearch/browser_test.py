@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 import asyncio
 import base64
+import itertools
 import re
 import shutil
 
-from treekle import from_plain
+from treekle import PlainTree, from_plain
 from zendriver.cdp import page, target
 from zendriver.cdp.input_ import DragData, DragIntercepted
 from zendriver.cdp.page import DomContentEventFired
@@ -20,6 +21,8 @@ from zendriver.core.keys import KeyEvents, SpecialKeys
 import pytest
 
 from wesearch import browser as api
+from wesearch.chrome import extension
+from wesearch.chrome.extension import ExtensionError
 from wesearch.fetch.transport import zendriver
 from wesearch.fetch.types import FetchSession
 from wesearch.types.errors import CooldownError, FetchError
@@ -1492,6 +1495,416 @@ def test_fill_refuses_noneditable_controls_without_typing(
     assert str(caught.value) == "Fill requires an editable text input or textarea."
     assert not element.keys
     assert not pool.chrome.tabs[0].commands
+
+
+class _Extension:
+    """A connection to a paired profile: scripted results, recorded calls."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, PlainTree]]] = []
+        self.timeouts: list[float] = []
+        self.found: dict[str, PlainTree] = {
+            "valid": True,
+            "count": 1,
+            "rendered": True,
+            "x": 40.0,
+            "y": 12.5,
+            "tag": "INPUT",
+            "type": "email",
+            "readonly": False,
+            "disabled": False,
+        }
+        self.failure: Exception | None = None
+        self.png = base64.b64encode(b"png-image").decode()
+
+    def call(
+        self,
+        op: str,
+        params: dict[str, PlainTree],
+        *,
+        timeout_sec: float,
+    ) -> dict[str, PlainTree]:
+        self.calls.append((op, params))
+        self.timeouts.append(timeout_sec)
+        if self.failure is not None:
+            raise self.failure
+        tab: dict[str, PlainTree] = {
+            "tab": "h1",
+            "url": "https://example.com/a",
+            "title": "A",
+        }
+        if op == "tabs":
+            return {"tabs": [tab]}
+        if op in ("tab.open", "tab.navigate", "tab.close", "tab.info"):
+            return tab
+        if op == "tab.screenshot":
+            return {"png": self.png}
+        if op == "tab.evaluate":
+            expression = str(params["expression"])
+            if "window.scrollBy" in expression:
+                return {"value": None}
+            if "__wesearchLocate" in expression:
+                return {"value": self.found}
+            if expression == api._matches_script("article"):
+                return {"value": {"title": "A", "texts": ["first post"], "valid": True}}
+            if expression == api._matches_script("p!!"):
+                return {"value": {"title": "A", "texts": [], "valid": False}}
+            return {
+                "value": {
+                    "title": "A",
+                    "text": "Signup form\nline two",
+                    "elements": [],
+                },
+            }
+        return {}
+
+    def ops(self) -> list[str]:
+        return [op for op, _ in self.calls]
+
+
+@pytest.fixture
+def paired(
+    monkeypatch: pytest.MonkeyPatch,
+    driver: tuple[_Pool, FetchSession],
+) -> tuple[_Extension, FetchSession, _Pool]:
+    pool, _ = driver
+    fake = _Extension()
+    session = FetchSession(
+        browser_backend="extension",
+        browser_profile="0123456789abcdef",
+    )
+
+    def connect(requested: FetchSession) -> _Extension:
+        assert requested is session
+        return fake
+
+    monkeypatch.setattr(extension, "connection", connect)
+    return fake, session, pool
+
+
+def test_an_extension_session_never_touches_the_isolated_chrome(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, pool = paired
+    result = api.browser("tabs", session=session)
+    assert result.tabs == (
+        api.BrowserTab(tab_id="h1", url="https://example.com/a", title="A"),
+    )
+    assert fake.ops() == ["tabs"]
+    assert not pool.attached
+    assert not pool.mode_calls
+
+
+def test_open_through_the_extension_loads_then_inspects_its_own_tab(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    result = api.browser(
+        "open",
+        url="https://example.com/signup",
+        max_chars=6,
+        timeout_sec=7,
+        session=session,
+    )
+    assert result.tab == api.BrowserTab(
+        tab_id="h1",
+        url="https://example.com/a",
+        title="A",
+    )
+    assert result.text == "Signup"
+    assert result.truncated
+    assert fake.ops() == ["tab.open", "tab.ready", "tab.evaluate", "tab.info"]
+    opened = fake.calls[0][1]
+    assert opened["url"] == "https://example.com/signup"
+    assert opened["deadline_ms"] == 7000
+    assert all(timeout > 7 for timeout in fake.timeouts)
+
+
+def test_the_extension_reports_headed_and_refuses_mode_changes(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    assert api.browser("mode", session=session).mode == "headed"
+    with pytest.raises(api.BrowserError, match="cannot change"):
+        api.browser("mode", mode="headless", restart=True, session=session)
+    assert not fake.calls
+
+
+def test_click_through_the_extension_is_trusted_input_at_the_center(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    api.browser("click", tab_id="h1", selector="#email", session=session)
+    _, sent = next(call for call in fake.calls if call[0] == "tab.input")
+    assert sent["events"] == [
+        {"kind": "mouse", "type": "mouseMoved", "x": 40.0, "y": 12.5},
+        {
+            "kind": "mouse",
+            "type": "mousePressed",
+            "x": 40.0,
+            "y": 12.5,
+            "button": "left",
+            "buttons": 1,
+            "click_count": 1,
+        },
+        {
+            "kind": "mouse",
+            "type": "mouseReleased",
+            "x": 40.0,
+            "y": 12.5,
+            "button": "left",
+            "buttons": 0,
+            "click_count": 1,
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("found", "message"),
+    [
+        ({"count": 0}, "Browser selector must match exactly one element"),
+        ({"count": 2}, "Browser selector must match exactly one element"),
+        ({"valid": False}, "Browser selector is not valid CSS."),
+        ({"rendered": False}, "Browser click target is not rendered"),
+    ],
+)
+def test_a_click_target_must_be_one_rendered_element(
+    paired: tuple[_Extension, FetchSession, _Pool],
+    found: dict[str, PlainTree],
+    message: str,
+) -> None:
+    fake, session, _ = paired
+    fake.found.update(found)
+    with pytest.raises(api.BrowserError, match=re.escape(message)):
+        api.browser("click", tab_id="h1", selector="#email", session=session)
+    assert "tab.input" not in fake.ops()
+
+
+def test_fill_through_the_extension_replaces_the_text_natively(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    api.browser("fill", tab_id="h1", selector="#email", text="a@b.c", session=session)
+    _, sent = next(call for call in fake.calls if call[0] == "tab.input")
+    assert sent["events"] == [
+        {"kind": "key", "key": "Backspace"},
+        {"kind": "text", "text": "a@b.c"},
+    ]
+    located = next(call for call in fake.calls if call[0] == "tab.evaluate")
+    assert "a@b.c" not in str(located[1]["expression"])
+
+
+@pytest.mark.parametrize(
+    "found",
+    [{"tag": "BUTTON"}, {"disabled": True}, {"readonly": True}, {"type": "file"}],
+)
+def test_fill_through_the_extension_refuses_noneditable_controls(
+    paired: tuple[_Extension, FetchSession, _Pool],
+    found: dict[str, PlainTree],
+) -> None:
+    fake, session, _ = paired
+    fake.found.update(found)
+    with pytest.raises(api.BrowserError, match="editable"):
+        api.browser("fill", tab_id="h1", selector="#email", text="x", session=session)
+    assert "tab.input" not in fake.ops()
+
+
+def test_press_through_the_extension_names_the_key(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    api.browser("press", tab_id="h1", selector="#email", key="Enter", session=session)
+    _, sent = next(call for call in fake.calls if call[0] == "tab.input")
+    assert sent["events"] == [{"kind": "key", "key": "Enter"}]
+
+
+def test_drag_through_the_extension_releases_at_the_offset(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    api.browser("drag", tab_id="h1", selector="#email", dx=100, dy=-2, session=session)
+    _, sent = next(call for call in fake.calls if call[0] == "tab.drag")
+    assert sent["start"] == [40.0, 12.5]
+    assert sent["end"] == [140.0, 10.5]
+    assert sent["steps"] == 25
+
+
+def test_scroll_and_selector_inspection_through_the_extension(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    result = api.browser("scroll", tab_id="h1", selector="article", session=session)
+    assert result.text == "[1] first post"
+    assert fake.ops() == ["tab.evaluate", "tab.ready", "tab.evaluate", "tab.info"]
+    assert fake.calls[0][1]["await_promise"] is True
+
+
+def test_a_pattern_greps_the_extension_page(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    _, session, _ = paired
+    result = api.browser("inspect", tab_id="h1", pattern="line", session=session)
+    assert result.text == "2:line two"
+    assert result.elements == ()
+
+
+def test_screenshot_through_the_extension_returns_png_bytes(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    assert (
+        api.browser("screenshot", tab_id="h1", session=session).screenshot
+        == b"png-image"
+    )
+    fake.png = "@" + fake.png
+    with pytest.raises(api.BrowserError, match="invalid image encoding"):
+        api.browser("screenshot", tab_id="h1", session=session)
+
+
+def test_close_through_the_extension_reports_the_closed_tab(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, _ = paired
+    assert api.browser("close", tab_id="h1", session=session).tab is not None
+    assert fake.calls == [("tab.close", {"tab": "h1"})]
+
+
+@pytest.mark.parametrize(
+    ("failure", "raised", "message"),
+    [
+        (
+            ExtensionError(
+                "pending",
+                "Site access to https://example.com awaits approval.",
+            ),
+            api.BrowserError,
+            "awaits approval",
+        ),
+        (
+            ExtensionError("not_owned", "That tab is not one this session controls."),
+            api.BrowserError,
+            "not one",
+        ),
+        (
+            ExtensionError("navigation", "net::ERR_FAILED", status=502),
+            FetchError,
+            "502",
+        ),
+        (TimeoutError(), api.BrowserError, "timed out"),
+        (ExtensionError("timeout", "Deadline."), api.BrowserError, "timed out after"),
+        (
+            zendriver.BrowserUnavailableError("The Chrome extension disconnected."),
+            api.BrowserError,
+            "disconnected",
+        ),
+    ],
+)
+def test_extension_failures_are_reported_without_another_backend(
+    paired: tuple[_Extension, FetchSession, _Pool],
+    failure: Exception,
+    raised: type[Exception],
+    message: str,
+) -> None:
+    fake, session, pool = paired
+    fake.failure = failure
+    with pytest.raises(raised, match=message):
+        api.browser("open", url="https://example.com/signup", session=session)
+    assert not pool.attached
+
+
+def test_a_workflow_runs_in_the_extension_and_returns_its_data(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    fake, session, pool = paired
+    result = api.browser(
+        "workflow",
+        tab_id="h1",
+        operation="hover",
+        params={"locator": {"role": "button"}},
+        timeout_sec=4,
+        session=session,
+    )
+    assert result.data == {}
+    ((op, params),) = fake.calls
+    assert op == "workflow"
+    assert params["operation"] == "hover"
+    assert params["tab"] == "h1"
+    assert params["locator"] == {"role": "button"}
+    assert not pool.attached
+
+
+def test_an_isolated_session_reports_workflows_unsupported(
+    driver: tuple[_Pool, FetchSession],
+) -> None:
+    pool, session = driver
+    with pytest.raises(api.BrowserError, match="isolated backend"):
+        api.browser("workflow", operation="history", session=session)
+    assert not pool.attached
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"action": "workflow"}, "operation is required only for workflow."),
+        (
+            {"action": "inspect", "tab_id": "h1", "operation": "hover"},
+            "operation is required only for workflow.",
+        ),
+        (
+            {"action": "inspect", "tab_id": "h1", "params": {"a": 1}},
+            "params are accepted only for workflow.",
+        ),
+        (
+            {"action": "workflow", "operation": "hover", "url": "https://example.com/"},
+            "url is required only for open/navigate.",
+        ),
+    ],
+)
+def test_workflow_arguments_are_action_specific(
+    paired: tuple[_Extension, FetchSession, _Pool],
+    arguments: dict[str, PlainTree],
+    message: str,
+) -> None:
+    fake, session, _ = paired
+    args = from_plain(arguments, _WorkflowArguments)
+    with pytest.raises(ValueError, match=_whole(message)):
+        api.browser(
+            args["action"],
+            tab_id=args.get("tab_id", ""),
+            url=args.get("url", ""),
+            operation=args.get("operation", ""),
+            params=args.get("params", {}),
+            session=session,
+        )
+    assert not fake.calls
+
+
+class _WorkflowArguments(TypedDict):
+    action: api.BrowserAction
+    tab_id: NotRequired[str]
+    url: NotRequired[str]
+    operation: NotRequired[str]
+    params: NotRequired[dict[str, PlainTree]]
+
+
+def test_an_invalid_selector_through_the_extension_is_reported(
+    paired: tuple[_Extension, FetchSession, _Pool],
+) -> None:
+    _, session, _ = paired
+    with pytest.raises(api.BrowserError, match="not valid CSS"):
+        api.browser("inspect", tab_id="h1", selector="p!!", session=session)
+
+
+def test_an_extension_action_stops_issuing_calls_at_its_deadline(
+    paired: tuple[_Extension, FetchSession, _Pool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, session, _ = paired
+    clock = SimpleNamespace(monotonic=itertools.count(0.0, 10.0).__next__)
+    monkeypatch.setattr(api, "time", clock)
+    with pytest.raises(api.BrowserError, match="timed out after 15 seconds"):
+        api.browser("inspect", tab_id="h1", timeout_sec=15, session=session)
+    assert fake.ops() == ["tab.ready"]
 
 
 if __name__ == "__main__":

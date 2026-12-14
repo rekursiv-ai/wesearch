@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from wesearch.browser import BrowserAction, BrowserMode, BrowserResult, BrowserTab
+from wesearch.chrome.workflows import BrowserOperation
+from wesearch.fetch.types import BrowserBackend
 from wesearch.mcp.schema import Field, Schema
 from wesearch.search.searxng import category_gloss
 from wesearch.search.types import DEFAULT_SEARCH_CHAIN, SearchBackends, SearxngCategory
@@ -35,6 +37,15 @@ class BrowserParamsSchema(Schema):
         annotation=BrowserAction,
         required=True,
         description="List tabs, open, navigate, inspect, click, fill, press, drag (press, move, release), scroll down one screen and inspect, screenshot, close, or report/change Chrome mode.",
+    )
+    backend = Field[BrowserBackend](
+        annotation=BrowserBackend,
+        description="Chrome backend: isolated or extension. Omit to use the session default.",
+    )
+    profile = Field[str](
+        annotation=str,
+        default="",
+        description="Paired Chrome profile ID; implies the extension backend. Use the same selection for later calls on that tab.",
     )
     tab_id = Field[str](
         annotation=str,
@@ -154,6 +165,15 @@ class BrowserParamsSchema(Schema):
         default=False,
         description="With pattern: let . match newlines and a match span lines (rg -U --multiline-dotall).",
     )
+    operation = Field[BrowserOperation](
+        annotation=BrowserOperation,
+        description="For action='workflow' (extension backend): snapshot, locate, hit_test, evaluate; hover, double_click, click_at, move, type, select, check, uncheck, shortcut; back, forward, reload, wait; viewport, viewport_reset, cursor; keep, release, handoff, end_turn, resume_turn, focus, takeover, resume, request; upload, download, assets, export_assets; tabs_query, history, bookmarks, bookmark_change, recent, top_sites, notify, layout; cdp_targets, cdp, cdp_subscribe, cdp_events; webmcp_tools, webmcp_call. Consent-gated ones answer outcome pending with a request id; poll operation='request'.",
+    )
+    params = Field[dict[str, object]](
+        annotation=dict,
+        schema_extra={"additionalProperties": True},
+        description="For action='workflow': the operation's arguments, e.g. {'locator': {'role': 'button', 'name': 'Save'}}.",
+    )
 
 
 def browser_data(result: BrowserResult) -> dict[str, PlainTree]:
@@ -183,12 +203,15 @@ def browser_data(result: BrowserResult) -> dict[str, PlainTree]:
         "truncated": result.truncated,
         "mode": result.mode,
         "restarted": result.restarted,
+        "data": result.data,
     }
 
 
 class FetchParamsSchema(Schema):
     """What the fetch tools accept."""
 
+    backend = BrowserParamsSchema.backend
+    profile = BrowserParamsSchema.profile
     url = Field[str](
         annotation=str,
         required=True,

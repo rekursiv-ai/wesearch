@@ -20,7 +20,7 @@ carrying the underlying exception message.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Literal
 
 import functools
@@ -41,10 +41,12 @@ except ImportError as e:  # pragma: no cover -- depends on the install's extras.
         "The wesearch MCP server requires the 'mcp' extra: pip install wesearch[mcp]",
     ) from e
 
-from treekle import json_dumps
+from treekle import PlainTree, from_plain, json_dumps
 
 from wesearch import browser
-from wesearch.fetch import FetchSession
+from wesearch.chrome.workflows import BrowserOperation  # noqa: TC001 -- MCPServer resolves tool signatures when it registers them.
+from wesearch.fetch.session import default_session
+from wesearch.fetch.types import BrowserBackend, FetchSession
 from wesearch.lib.userdirs import cache_dir
 from wesearch.mcp.types import (
     BrowserParamsSchema,
@@ -435,6 +437,8 @@ def web_fetch(
     transport: Transport = "auto",
     extractor: Extractor = "html2text",
     *,
+    backend: BrowserBackend | None = None,
+    profile: str = "",
     ctx: Context[FetchSession] | None = None,
 ) -> dict[str, object]:
     """Fetch a page and return its extracted text.
@@ -447,6 +451,8 @@ def web_fetch(
       max_chars: Most characters of text to return; at least 1.
       transport: Retrieval path; see the list at the end.
       extractor: How the page becomes text; the values are listed at the end.
+      backend: Override the session's browser backend for browser-backed fetches.
+      profile: Paired Chrome profile ID; implies the extension backend.
       ctx: The request, injected by the server; not a client argument.
 
     Returns:
@@ -466,7 +472,7 @@ def web_fetch(
         url,
         max_chars=max_chars,
         policy=PolicyParams(transport=transport, extractor=extractor),
-        session=_session(ctx),
+        session=_session(ctx, backend=backend, profile=profile),
     )
     return {
         "url": result.url,
@@ -482,6 +488,8 @@ def web_fetch(
 def web_browser(
     action: browser.BrowserAction,
     *,
+    backend: BrowserBackend | None = None,
+    profile: str = "",
     tab_id: str = "",
     url: str = "",
     selector: str = "",
@@ -505,9 +513,15 @@ def web_browser(
     only_matching: bool = False,
     max_count: int = 0,
     multiline: bool = False,
+    operation: BrowserOperation | None = None,
+    params: dict[str, object] | None = None,
     ctx: Context[FetchSession] | None = None,
 ) -> CallToolResult:
-    """Interact with the existing persistent Chrome; tabs survive calls and disconnects.
+    """Interact with the Chrome the session's browser backend selects.
+
+    The isolated backend is wesearch's persistent Chrome; tabs survive calls and
+    disconnects. The extension backend drives a Chrome profile the user paired,
+    on tabs this session opened there and sites the user approved.
 
     Reads need no approval. Obtain user approval before purchases, accepting terms,
     account changes, or other consequential externally visible actions. Use tab ids
@@ -518,6 +532,8 @@ def web_browser(
 
     Args:
       action: Browser action; see the parameter list below.
+      backend: Override the session's browser backend.
+      profile: Paired Chrome profile ID; implies the extension backend.
       tab_id: Stable tab target id, except for tabs/open/mode.
       url: Public HTTP(S) destination for open/navigate.
       selector: CSS selector for click/fill/press/drag; scopes inspect/scroll text.
@@ -541,6 +557,8 @@ def web_browser(
       only_matching: Pattern flag; see the parameter list below.
       max_count: Pattern flag; see the parameter list below.
       multiline: Pattern flag; see the parameter list below.
+      operation: For action='workflow'; see the parameter list below.
+      params: The workflow's arguments; see the parameter list below.
       ctx: The request, injected by the server; not a client argument.
 
     Returns:
@@ -573,7 +591,9 @@ def web_browser(
         only_matching=only_matching,
         max_count=max_count,
         multiline=multiline,
-        session=_session(ctx),
+        operation=operation or "",
+        params=from_plain(params or {}, dict[str, PlainTree]),
+        session=_session(ctx, backend=backend, profile=profile),
     )
     data = browser_data(result)
     response = CallToolResult(
@@ -598,14 +618,23 @@ def main() -> int:
     return 0
 
 
-def _session(ctx: Context[FetchSession] | None) -> FetchSession | None:
-    """Return the server's session; ``None`` (the process's shared one) outside a request."""
-    if not isinstance(ctx, Context):
-        return None
-    try:
-        return ctx.request_context.lifespan_context
-    except ValueError:
-        return None
+def _session(
+    ctx: Context[FetchSession] | None,
+    *,
+    backend: BrowserBackend | None = None,
+    profile: str = "",
+) -> FetchSession | None:
+    """Select a browser within the lifespan or process session."""
+    session = None
+    if isinstance(ctx, Context):
+        with suppress(ValueError):
+            session = ctx.request_context.lifespan_context
+    if backend is None and not profile:
+        return session
+    return (session or default_session()).select_browser(
+        backend=backend,
+        profile=profile,
+    )
 
 
 # Not a package `__main__.py`: `mcp` is an optional extra, so `python -m

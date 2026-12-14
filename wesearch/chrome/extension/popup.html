@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>wesearch</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <strong>wesearch browser bridge</strong>
+  <span id="status"></span>
+</header>
+<section>
+  <label>Profile name <input id="label" maxlength="60"></label>
+  <div class="muted">Profile id <code id="profile"></code></div>
+  <button id="connect">Connect this profile</button>
+  <button id="disconnect">Disconnect</button>
+  <p class="muted">Connecting lets wesearch sessions on this computer open and
+  control their own tabs here, on sites you approve. Chrome shows its own
+  notice while a session's debugger is attached to a tab.</p>
+  <label><input id="cursor" type="checkbox"> Show the agent's cursor</label>
+</section>
+<section>
+  <h2>Site requests</h2>
+  <label><input id="allow-all" type="checkbox"> Allow all public sites</label>
+  <p class="muted">Skips site prompts for agent tabs, which can use this
+  profile's sign-ins. Denied sites and other approvals still apply.</p>
+  <ul id="approvals"></ul>
+  <h2>Requests</h2>
+  <ul id="requests"></ul>
+</section>
+<section>
+  <h2>Share a tab</h2>
+  <input id="search" placeholder="Search open tabs"> <button id="find">Find</button>
+  <select id="share-session"></select>
+  <ul id="picker"></ul>
+  <p id="preview-note" class="muted"></p>
+  <img id="preview" hidden alt="Preview of the selected tab" width="360">
+</section>
+<section>
+  <h2>Sessions</h2>
+  <ul id="sessions"></ul>
+</section>
+<section>
+  <h2>Approved sites</h2>
+  <ul id="approved"></ul>
+  <h2>Denied sites</h2>
+  <ul id="denied"></ul>
+  <h2>Profile data grants</h2>
+  <ul id="grants"></ul>
+</section>
+<section>
+  <h2>Activity</h2>
+  <ol id="activity"></ol>
+  <h2>Layout changes</h2>
+  <ol id="audit"></ol>
+</section>
+<script src="popup.js"></script>
+</body>
+</html>
