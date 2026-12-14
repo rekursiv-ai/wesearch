@@ -6,22 +6,26 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+import argparse
 import asyncio
 import base64
 import functools
 import io
 import json
 import os
+import shutil
 import socket
 import stat
+import subprocess
 import sys
 
-from treekle import from_plain
+from treekle import from_plain, json_loads
 
 import pytest
 import pytest_asyncio
 
 from wesearch.chrome import bridge, host
+from wesearch.lib.userdirs import config_dir
 
 
 if TYPE_CHECKING:
@@ -523,19 +527,40 @@ async def test_a_host_closed_before_its_hello_withdraws_nothing() -> None:
 @pytest.mark.asyncio
 async def test_run_serves_the_extension_until_it_goes() -> None:
     to_host = asyncio.StreamReader()
-    sent: list[Frame] = []
-
-    async def write(frame: Frame) -> None:
-        sent.append(frame)
-
+    extension = _Extension()
     to_host.feed_data(
         bridge.encode({"type": "hello", "profile": _PROFILE, "label": "Work"})
         + bridge.encode({"type": "decide", "session": "none", "request": 1}),
     )
-    to_host.feed_eof()
+    serving = asyncio.create_task(host.run(to_host, extension.send))
     async with asyncio.timeout(2):
-        await host.run(to_host, write)
-    assert sent == [{"type": "decision", "request": 1, "allow": False}]
+        try:
+            assert await extension.next("decision") == {
+                "type": "decision",
+                "request": 1,
+                "allow": False,
+            }
+            (pairing,) = bridge.paired_profiles()
+            reader, writer = await asyncio.open_unix_connection(path=pairing.address)
+            try:
+                client = _Client(reader, writer)
+                await client.send({"type": "hello", "token": pairing.token})
+                request = await extension.next("call")
+                assert request.get("op") == "session.open"
+                to_host.feed_data(
+                    bridge.encode(
+                        {"type": "result", "call": request.get("call", 0), "ok": True},
+                    ),
+                )
+                welcome = await client.receive()
+                assert welcome is not None
+                assert welcome["type"] == "welcome"
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            to_host.feed_eof()
+            await serving
     assert bridge.paired_profiles() == ()
 
 
@@ -548,7 +573,10 @@ async def test_run_refuses_a_first_frame_that_is_not_a_hello() -> None:
     async def write(frame: Frame) -> None:
         del frame
 
-    with pytest.raises(bridge.BridgeError, match="hello"):
+    with pytest.raises(
+        bridge.BridgeError,
+        match=r"^The extension must open with a hello\.$",
+    ):
         await host.run(to_host, write)
 
 
@@ -557,15 +585,23 @@ def test_install_registers_the_host_for_the_extension_only(tmp_path: Path) -> No
     manifest = host.install(user_data_dir=user_data, python="/usr/bin/python3")
     assert manifest == user_data / "NativeMessagingHosts" / "ai.rekursiv.wesearch.json"
     written = cast(dict[str, object], json.loads(manifest.read_text()))
-    assert written["name"] == "ai.rekursiv.wesearch"
-    assert written["type"] == "stdio"
-    assert written["allowed_origins"] == [f"chrome-extension://{host.EXTENSION_ID}/"]
     launcher = Path(cast(str, written["path"]))
     assert launcher.is_absolute()
-    assert os.access(launcher, os.X_OK)
-    script = launcher.read_text()
-    assert script.startswith("#!/bin/sh\n")
-    assert "'/usr/bin/python3' -P -m wesearch.chrome serve" in script
+    assert manifest.read_text() == json.dumps(
+        {
+            "name": "ai.rekursiv.wesearch",
+            "description": "wesearch browser bridge",
+            "path": str(launcher),
+            "type": "stdio",
+            "allowed_origins": [f"chrome-extension://{host.EXTENSION_ID}/"],
+        },
+        indent=2,
+    )
+    assert stat.S_IMODE(launcher.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(launcher.stat().st_mode) == 0o755
+    assert launcher.read_text() == (
+        "#!/bin/sh\nexec '/usr/bin/python3' -P -m wesearch.chrome serve \"$@\"\n"
+    )
 
 
 def test_the_extension_id_is_derived_from_its_manifest_key() -> None:
@@ -576,12 +612,245 @@ def test_the_install_command_registers_and_says_where_to_load_from(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert host.main(["install", "--user-data-dir", str(tmp_path)]) == 0
+    assert host.main(["install", "--unpacked", "--user-data-dir", str(tmp_path)]) == 0
     printed = capsys.readouterr().out
     assert (
         str(tmp_path / "NativeMessagingHosts" / "ai.rekursiv.wesearch.json") in printed
     )
     assert str(Path(host.__file__).parent / "extension") in printed
+
+
+@pytest.mark.parametrize(
+    ("platform", "directory"),
+    [("darwin", "Google/Chrome"), ("linux", "google-chrome")],
+)
+def test_install_defaults_to_the_platform_chrome_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    directory: str,
+) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
+    assert host.main(["install", "--unpacked"]) == 0
+    config = config_dir()
+    assert (
+        config / directory / "NativeMessagingHosts" / f"{host.HOST_NAME}.json"
+    ).is_file()
+
+
+def test_default_install_only_registers_the_packaged_extension(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files: dict[str, bytes] = {}
+
+    def run(*command: str) -> bytes:
+        if command[0] == "/chrome":
+            source = Path(command[1].split("=", 1)[1])
+            assert (source / "background.js").is_file()
+            source.with_suffix(".pem").write_bytes(b"key")
+            source.with_suffix(".crx").write_bytes(b"Cr24")
+        elif command[0] == "/openssl":
+            return b"test public key"
+        else:
+            assert command[:5] == ("sudo", "/usr/bin/install", "-D", "-m", "0644")
+            files[command[-1]] = Path(command[-2]).read_bytes()
+        return b""
+
+    def executable(name: str) -> str:
+        return "/openssl" if name == "openssl" else "/chrome"
+
+    def approve(prompt: str) -> str:
+        assert "sudo" in prompt
+        return "yes"
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", executable)
+    monkeypatch.setattr("builtins.input", approve)
+    monkeypatch.setattr(host, "_run_install", run)
+    command = ["install", "--user-data-dir", str(tmp_path)]
+    assert host.main(command) == 0
+    assert host.main(command) == 0
+    chrome_id = host.extension_id(base64.b64encode(b"test public key").decode())
+    policy = files["/etc/opt/chrome/policies/managed/rekursiv-wesearch.json"]
+    assert json_loads(policy, dict[str, list[str]]) == {
+        "ExtensionInstallForcelist": [
+            f"{chrome_id};file:///etc/opt/chrome/wesearch/updates.xml",
+        ],
+    }
+    assert files["/etc/opt/chrome/wesearch/wesearch.crx"] == b"Cr24"
+    registration = tmp_path / "NativeMessagingHosts" / f"{host.HOST_NAME}.json"
+    allowed = json_loads(registration.read_bytes(), dict[str, object])
+    assert allowed["allowed_origins"] == [f"chrome-extension://{chrome_id}/"]
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_managed_install_writes_nothing_before_consent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    available: bool,
+) -> None:
+    def executable(name: str) -> str | None:
+        return f"/{name}" if available else None
+
+    def decline(prompt: str) -> str:
+        assert "sudo" in prompt
+        return "no"
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", executable)
+    monkeypatch.setattr("builtins.input", decline)
+    assert host.main(["install", "--user-data-dir", str(tmp_path)]) == 1
+    assert not list(tmp_path.iterdir())
+
+
+def test_uninstall_reports_a_failed_removal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    policy = tmp_path / "policy.json"
+    policy.write_text("{}")
+
+    def fail(*command: str) -> bytes:
+        raise subprocess.CalledProcessError(1, command)
+
+    def approve(prompt: str) -> str:
+        assert "sudo" in prompt
+        return "yes"
+
+    monkeypatch.setattr(host, "_POLICY", policy)
+    monkeypatch.setattr(host, "_PACKAGES", tmp_path / "packages")
+    monkeypatch.setattr(host, "_run_install", fail)
+    monkeypatch.setattr("builtins.input", approve)
+    assert host.main(["uninstall", "--user-data-dir", str(tmp_path / "chrome")]) == 1
+    assert "Wesearch uninstall failed" in capsys.readouterr().err
+
+
+def test_uninstall_removes_what_unpacked_install_wrote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def refuse(*command: str) -> bytes:
+        raise AssertionError(command)
+
+    monkeypatch.setattr(host, "_POLICY", tmp_path / "policy.json")
+    monkeypatch.setattr(host, "_PACKAGES", tmp_path / "packages")
+    monkeypatch.setattr(host, "_run_install", refuse)
+    chrome = tmp_path / "chrome"
+    assert host.main(["install", "--unpacked", "--user-data-dir", str(chrome)]) == 0
+    registration = chrome / "NativeMessagingHosts" / "ai.rekursiv.wesearch.json"
+    launcher = Path(
+        from_plain(
+            json_loads(registration.read_bytes(), dict[str, object])["path"],
+            str,
+        ),
+    )
+    key = config_dir() / "rekursiv-ai" / "secrets" / "chrome-wesearch.pem"
+    key.parent.mkdir(parents=True)
+    key.write_bytes(b"key")
+    capsys.readouterr()
+    assert host.main(["uninstall", "--user-data-dir", str(chrome)]) == 0
+    assert not registration.exists()
+    assert not launcher.exists()
+    assert key.exists()
+    assert str(key) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("answer", "code"), [("yes", 0), ("no", 1)])
+def test_uninstall_removes_managed_files_only_with_consent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+    code: int,
+) -> None:
+    policy = tmp_path / "policy.json"
+    policy.write_text("{}")
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    commands: list[tuple[str, ...]] = []
+
+    def run(*command: str) -> bytes:
+        commands.append(command)
+        return b""
+
+    def ask(prompt: str) -> str:
+        assert "sudo" in prompt
+        return answer
+
+    monkeypatch.setattr(host, "_POLICY", policy)
+    monkeypatch.setattr(host, "_PACKAGES", packages)
+    monkeypatch.setattr(host, "_run_install", run)
+    monkeypatch.setattr("builtins.input", ask)
+    chrome = tmp_path / "chrome"
+    host.install(user_data_dir=chrome)
+    registration = chrome / "NativeMessagingHosts" / "ai.rekursiv.wesearch.json"
+    assert host.main(["uninstall", "--user-data-dir", str(chrome)]) == code
+    removal = [("sudo", "/bin/rm", "-rf", "--", str(policy), str(packages))]
+    assert commands == (removal if code == 0 else [])
+    assert registration.exists() == (code == 1)
+
+
+def test_install_command_collects_subprocess_output() -> None:
+    assert host._run_install(sys.executable, "--version").startswith(b"Python ")
+
+
+def test_default_install_explains_when_managed_install_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert host.main(["install"]) == 1
+    assert "Chrome Web Store" in capsys.readouterr().err
+
+
+def test_cli_requires_a_command_and_documents_each_command(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as missing:
+        host.main([])
+    assert missing.value.code == 2
+    with pytest.raises(SystemExit) as help_exit:
+        host.main(["--help"])
+    assert help_exit.value.code == 0
+    top_help = capsys.readouterr().out
+    assert "Register the native host." in top_help
+    assert "List connected profiles." in top_help
+    assert "Remove what install wrote." in top_help
+    assert "Run as Chrome's native host." in top_help
+    with pytest.raises(SystemExit) as serve_help:
+        host.main(["serve", "--help"])
+    assert serve_help.value.code == 0
+    assert "What Chrome passes." in capsys.readouterr().out
+
+
+def test_serve_accepts_optional_chrome_arguments() -> None:
+    parser = argparse.ArgumentParser()
+    host._add_arguments(parser)
+    assert vars(parser.parse_args(["serve"])) == {"command": "serve", "origin": []}
+    assert vars(parser.parse_args(["serve", "chrome-extension://x/", "extra"])) == {
+        "command": "serve",
+        "origin": ["chrome-extension://x/", "extra"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_mac_host_socket_uses_a_private_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    extension = _Extension()
+    routed = host.Host(to_extension=extension.send)
+    try:
+        await routed.on_extension(
+            {"type": "hello", "profile": _PROFILE, "label": "Work"},
+        )
+        address = Path(routed.address)
+        assert address.is_absolute()
+        assert stat.S_IMODE(address.parent.stat().st_mode) == 0o700
+    finally:
+        await routed.close()
+    assert not address.parent.exists()
 
 
 def test_the_profiles_command_lists_connected_profiles(

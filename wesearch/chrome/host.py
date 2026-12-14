@@ -30,6 +30,7 @@ import contextlib
 import functools
 import hashlib
 import hmac
+import html
 import itertools
 import json
 import logging
@@ -37,6 +38,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -72,6 +74,9 @@ HOST_NAME: Final = "ai.rekursiv.wesearch"
 EXTENSION_ID: Final = "pedibkhflddaenkogjafghicdbmefbhb"
 """The extension's id, fixed by the public key in its manifest."""
 
+_POLICY = Path("/etc/opt/chrome/policies/managed/rekursiv-wesearch.json")
+_PACKAGES = Path("/etc/opt/chrome/wesearch")
+
 
 class Host:
     """Route frames between the extension and the sessions it serves.
@@ -89,6 +94,7 @@ class Host:
         self._ids = itertools.count(1)
         self.pairing: Pairing | None = None
         self.address = ""
+        self._socket_dir: tempfile.TemporaryDirectory[str] | None = None
         self.tasks: set[asyncio.Task[None]] = set()
         """Session connections being served; :meth:`close` cancels them."""
         self.open_timeout_sec = 10.0
@@ -170,6 +176,8 @@ class Host:
         for directory in self.uploads:
             shutil.rmtree(directory, ignore_errors=True)
         self.uploads.clear()
+        if self._socket_dir is not None:
+            self._socket_dir.cleanup()
 
     # Chrome hands a page's file control only paths, so the bytes the extension read
     # from the user's choice land here, private to this user, until the host exits.
@@ -202,6 +210,9 @@ class Host:
     def _hello(self, profile: str, label: str) -> None:
         if self.pairing is not None and profile != self.pairing.profile:
             raise bridge.BridgeError("The extension changed its profile id.")
+        if not self.address and sys.platform == "darwin":
+            self._socket_dir = tempfile.TemporaryDirectory(prefix="wesearch-")
+            self.address = str(Path(self._socket_dir.name) / "host.sock")
         self.pairing = Pairing(
             profile=profile,
             label=label,
@@ -376,17 +387,15 @@ async def run(
     if first is None or first["type"] != "hello":
         raise bridge.BridgeError("The extension must open with a hello.")
     routed = Host(to_extension=to_extension)
-    await routed.on_extension(first)
-
-    server = await asyncio.start_unix_server(
-        functools.partial(_accept, routed),
-        path=routed.address,
-    )
     try:
-        while (frame := await bridge.read_frame(stdin)) is not None:
-            await routed.on_extension(frame)
+        await routed.on_extension(first)
+        async with await asyncio.start_unix_server(
+            functools.partial(_accept, routed),
+            path=routed.address,
+        ):
+            while (frame := await bridge.read_frame(stdin)) is not None:
+                await routed.on_extension(frame)
     finally:
-        server.close()
         await routed.close()
 
 
@@ -402,7 +411,12 @@ def extension_id(key: str) -> str:
     return "".join(chr(ord("a") + int(digit, 16)) for digit in digest)
 
 
-def install(*, user_data_dir: Path, python: str = sys.executable) -> Path:
+def install(
+    *,
+    user_data_dir: Path,
+    python: str = sys.executable,
+    chrome_id: str = EXTENSION_ID,
+) -> Path:
     """Register this host for the extension in a Chrome user data directory.
 
     Writes a launcher under wesearch's data directory and the host manifest
@@ -412,6 +426,7 @@ def install(*, user_data_dir: Path, python: str = sys.executable) -> Path:
     Args:
       user_data_dir: Chrome's user data directory, e.g. ``~/.config/google-chrome``.
       python: The interpreter the launcher runs.
+      chrome_id: The ID of the extension Chrome loads.
 
     Returns:
       manifest: The host manifest written.
@@ -424,25 +439,23 @@ def install(*, user_data_dir: Path, python: str = sys.executable) -> Path:
     )
     launcher = data_dir() / "rekursiv-ai" / "wesearch" / "chrome" / "native-host"
     package = Host.__module__.rpartition(".")[0]
-    launcher.write_text(
-        f'#!/bin/sh\nexec {_quote(python)} -P -m {package} serve "$@"\n',
-        encoding="utf-8",
+    launcher.write_bytes(
+        f'#!/bin/sh\nexec {_quote(python)} -P -m {package} serve "$@"\n'.encode(),
     )
     launcher.chmod(0o755)
     manifest = user_data_dir / "NativeMessagingHosts" / f"{HOST_NAME}.json"
     manifest.parent.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(
+    manifest.write_bytes(
         json.dumps(
             {
                 "name": HOST_NAME,
                 "description": "wesearch browser bridge",
                 "path": str(launcher),
                 "type": "stdio",
-                "allowed_origins": [f"chrome-extension://{EXTENSION_ID}/"],
+                "allowed_origins": [f"chrome-extension://{chrome_id}/"],
             },
             indent=2,
-        ),
-        encoding="utf-8",
+        ).encode(),
     )
     return manifest
 
@@ -466,6 +479,17 @@ def main(argv: list[str] | None = None) -> int:
     _add_arguments(parser)
     flags = cast(Flags, parser.parse_args(argv))
     if flags.command == "install":
+        if not flags.unpacked:
+            try:
+                return _install_managed(flags.user_data_dir)
+            except (
+                OSError,
+                subprocess.CalledProcessError,
+                ValueError,
+                EOFError,
+            ) as error:
+                print(f"Wesearch install failed: {error}", file=sys.stderr)
+                return 1
         manifest = install(user_data_dir=flags.user_data_dir)
         print(f"Registered {HOST_NAME} in {manifest}.")
         print(
@@ -474,6 +498,12 @@ def main(argv: list[str] | None = None) -> int:
             " then connect the profile from its toolbar button.",
         )
         return 0
+    if flags.command == "uninstall":
+        try:
+            return _uninstall(flags.user_data_dir)
+        except (OSError, subprocess.CalledProcessError, EOFError) as error:
+            print(f"Wesearch uninstall failed: {error}", file=sys.stderr)
+            return 1
     if flags.command == "profiles":
         for pairing in bridge.paired_profiles():
             print(f"{pairing.profile}\t{pairing.label}")
@@ -491,6 +521,135 @@ class Flags(Protocol):
 
     command: str
     user_data_dir: Path
+    unpacked: bool
+
+
+def _install_managed(user_data_dir: Path) -> int:
+    if sys.platform != "linux":
+        raise OSError(
+            "Managed installation from a local CRX requires Linux. On macOS, "
+            "use a Chrome Web Store build with Chrome policy or a managed device. "
+            "Use --unpacked only if the debugging banner is acceptable.",
+        )
+    chrome = shutil.which("google-chrome-stable") or shutil.which("google-chrome")
+    openssl = shutil.which("openssl")
+    if chrome is None or openssl is None:
+        raise OSError("Install Google Chrome and OpenSSL before installing wesearch.")
+    packages = _PACKAGES
+    policy = _POLICY
+    print(f"Install wesearch for all Chrome profiles on this machine via {policy}.")
+    print(f"Install the signed package and its update manifest in {packages}.")
+    if input("Continue with sudo? [y/N] ").strip().lower() not in {"y", "yes"}:
+        return 1
+    with tempfile.TemporaryDirectory(prefix="wesearch-install-") as temporary:
+        source = Path(temporary)
+        chrome_id = _prepare_managed(
+            source,
+            packages=packages,
+            chrome=chrome,
+            openssl=openssl,
+        )
+        for filename in ("wesearch.crx", "updates.xml"):
+            _run_install(
+                "sudo",
+                "/usr/bin/install",
+                "-D",
+                "-m",
+                "0644",
+                str(source / filename),
+                str(packages / filename),
+            )
+        _run_install(
+            "sudo",
+            "/usr/bin/install",
+            "-D",
+            "-m",
+            "0644",
+            str(source / policy.name),
+            str(policy),
+        )
+    manifest = install(user_data_dir=user_data_dir, chrome_id=chrome_id)
+    print(f"Registered {HOST_NAME} in {manifest} for {chrome_id}.")
+    print(
+        "Reload chrome://policy, then click Connect this profile in managed wesearch.",
+    )
+    return 0
+
+
+def _uninstall(user_data_dir: Path) -> int:
+    managed = [str(p) for p in (_POLICY, _PACKAGES) if p.exists()]
+    if managed:
+        print(f"Remove wesearch's Chrome policy and package: {' '.join(managed)}.")
+        if input("Continue with sudo? [y/N] ").strip().lower() not in {"y", "yes"}:
+            return 1
+        _run_install("sudo", "/bin/rm", "-rf", "--", *managed)
+    manifest = user_data_dir / "NativeMessagingHosts" / f"{HOST_NAME}.json"
+    manifest.unlink(missing_ok=True)
+    (data_dir() / "rekursiv-ai" / "wesearch" / "chrome" / "native-host").unlink(
+        missing_ok=True,
+    )
+    key = config_dir() / "rekursiv-ai" / "secrets" / "chrome-wesearch.pem"
+    print(f"Removed {manifest} and its launcher.")
+    if managed:
+        print("Reload chrome://policy to remove the managed extension.")
+    print("Remove any unpacked copy at chrome://extensions.")
+    if key.exists():
+        print(f"Kept the signing key {key}; a reinstall keeps the same extension ID.")
+    return 0
+
+
+def _prepare_managed(source: Path, *, packages: Path, chrome: str, openssl: str) -> str:
+    key = config_dir() / "rekursiv-ai" / "secrets" / "chrome-wesearch.pem"
+    key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    extension = source / "wesearch"
+    shutil.copytree(_CWD / "extension", extension)
+    manifest = extension / "manifest.json"
+    fields = json_loads(manifest.read_bytes(), dict[str, PlainTree])
+    version = html.escape(from_plain(fields["version"], str), quote=True)
+    fields.pop("key", None)
+    update = (packages / "updates.xml").as_uri()
+    fields["update_url"] = update
+    manifest.write_text(json.dumps(fields), encoding="utf-8")
+    pack = (chrome, f"--pack-extension={extension}")
+    if key.is_file():
+        _run_install(*pack, f"--pack-extension-key={key}")
+    else:
+        _run_install(*pack)
+        generated = extension.with_suffix(".pem")
+        descriptor = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(generated.read_bytes())
+    public = _run_install(
+        openssl,
+        "pkey",
+        "-in",
+        str(key),
+        "-pubout",
+        "-outform",
+        "DER",
+    )
+    chrome_id = extension_id(base64.b64encode(public).decode("ascii"))
+    url = (packages / "wesearch.crx").as_uri()
+    (source / "updates.xml").write_text(
+        '<gupdate xmlns="http://www.google.com/update2/response" protocol="2.0">'
+        f'<app appid="{chrome_id}"><updatecheck codebase="{url}" '
+        f'version="{version}"/></app></gupdate>\n',
+        encoding="utf-8",
+    )
+    (source / "rekursiv-wesearch.json").write_text(
+        json.dumps({"ExtensionInstallForcelist": [f"{chrome_id};{update}"]}, indent=2),
+        encoding="utf-8",
+    )
+    return chrome_id
+
+
+def _run_install(*command: str) -> bytes:
+    result = subprocess.run(  # noqa: S603 -- Fixed local commands and paths, no shell.
+        command,
+        check=True,
+        stdout=subprocess.PIPE,
+    )
+    return result.stdout
 
 
 class _Manifest(TypedDict):
@@ -571,11 +730,22 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     installing = commands.add_parser("install", help="Register the native host.")
     installing.add_argument(
-        "--user-data-dir",
-        type=Path,
-        default=config_dir() / "google-chrome",
-        help="Chrome's user data directory (default: Google Chrome's).",
+        "--unpacked",
+        action="store_true",
+        help="Register only; load the extension by hand.",
     )
+    uninstalling = commands.add_parser("uninstall", help="Remove what install wrote.")
+    for command in (installing, uninstalling):
+        command.add_argument(
+            "--user-data-dir",
+            type=Path,
+            default=(
+                config_dir() / "Google" / "Chrome"
+                if sys.platform == "darwin"
+                else config_dir() / "google-chrome"
+            ),
+            help="Chrome's user data directory (default: Google Chrome's).",
+        )
     commands.add_parser("profiles", help="List connected profiles.")
     serving = commands.add_parser("serve", help="Run as Chrome's native host.")
     serving.add_argument("origin", nargs="*", help="What Chrome passes.")
