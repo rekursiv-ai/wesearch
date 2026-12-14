@@ -80,6 +80,7 @@ __all__ = [
     "on_screen",
     "open_agent_tab",
     "open_window",
+    "unwrap_viewer",
 ]
 
 logger = logging.getLogger(__name__)
@@ -374,6 +375,22 @@ def open_window(url: str, *, profile_dir: Path, gate: Gate) -> None:
             )
         raise
     pool.shutdown()
+
+
+def unwrap_viewer(
+    page: str,
+    *,
+    # Chrome's JSON formatter mounts empty divs after the </pre>.
+    viewer: re.Pattern[str] = re.compile(
+        r"^<html[^>]*>\s*<head>.*?color-scheme.*?</head>\s*"
+        r"<body[^>]*>\s*<pre[^>]*>(?P<payload>.*)</pre>"
+        r"(?:\s*<div[^>]*></div>)*\s*</body>\s*</html>$",
+        re.DOTALL | re.IGNORECASE,
+    ),
+) -> str:
+    """Return the payload Chrome wraps a non-HTML response in, else ``page``."""
+    match = viewer.match(page.strip())
+    return unescape(match["payload"]) if match else page
 
 
 class BrowserPool:
@@ -742,7 +759,7 @@ async def _load(
                 # Before the read: a navigation between read and wait must count.
                 seen = guard.commits
                 page = await tab.get_content()
-                payload = _unwrap_viewer(page)
+                payload = unwrap_viewer(page)
                 remaining = deadline - loop.time()
                 walled = classify_challenge(
                     payload,
@@ -796,7 +813,7 @@ async def _load(
     for hop_status, hop_headers, hop_url in pages[:-1]:
         on_response(hop_status, hop_headers, hop_url)
     on_response(status, received, landed)
-    content = _unwrap_viewer(page).encode()
+    content = unwrap_viewer(page).encode()
     if status >= 400:
         raise classify_http_error(landed, status, received, content)
     return content
@@ -834,22 +851,6 @@ def _with_credentials(
             for k, v in (kept | credentials).items()
         ],
     )
-
-
-def _unwrap_viewer(
-    page: str,
-    *,
-    # Chrome's JSON formatter mounts empty divs after the </pre>.
-    viewer: re.Pattern[str] = re.compile(
-        r"^<html[^>]*>\s*<head>.*?color-scheme.*?</head>\s*"
-        r"<body[^>]*>\s*<pre[^>]*>(?P<payload>.*)</pre>"
-        r"(?:\s*<div[^>]*></div>)*\s*</body>\s*</html>$",
-        re.DOTALL | re.IGNORECASE,
-    ),
-) -> str:
-    """Return the payload Chrome wraps a non-HTML response in, else ``page``."""
-    match = viewer.match(page.strip())
-    return unescape(match["payload"]) if match else page
 
 
 def _wire_url(url: str) -> str:

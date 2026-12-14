@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, Self
+from typing import TYPE_CHECKING, Literal, Protocol, Self, get_args
 
 import asyncio
+import os
 import threading
 
 from wesearch.fetch.gate import FileGate, Gate
@@ -22,7 +24,14 @@ if TYPE_CHECKING:
     from wesearch.types.params import HttpMethod
 
 
-__all__ = ["Fetch", "FetchSession", "Shutdownable", "ValidatedHost"]
+__all__ = ["BrowserBackend", "Fetch", "FetchSession", "Shutdownable", "ValidatedHost"]
+
+BrowserBackend = Literal["isolated", "extension"]
+"""Which Chrome a session's browser paths drive.
+
+``isolated`` is wesearch's own managed profile; ``extension`` is a running
+Chrome profile the user paired through the wesearch extension.
+"""
 
 
 class Shutdownable(Protocol):
@@ -54,16 +63,28 @@ class FetchSession:
       async with FetchSession() as session:
           body = await asyncio.to_thread(fetch, url, session=session)
 
+    Every browser path -- the browser transport, :func:`wesearch.browser.browser`,
+    and the tools built on them -- drives the backend this session selects, and
+    never another: an unavailable backend is an error, not a fallback.
+
     Attributes:
       profiles: Where cookies persist, per egress IP and host, across processes.
-      profile_dir: Chrome profile the browser transport uses.
+      browser_backend: The Chrome every browser path of this session drives;
+        defaults to ``WESEARCH_BROWSER_BACKEND``, else ``isolated``.
+      browser_profile: For ``extension``, the paired profile's id; empty selects
+        the only paired profile and refuses a choice among several. Defaults to
+        ``WESEARCH_BROWSER_PROFILE``.
+      profile_dir: Chrome profile the ``isolated`` backend uses.
       headless: Run that Chrome without a window.
       egress: This host's public IP once probed; ``""`` before.
       egress_retry_at: Monotonic time before which a failed probe is not
         repeated; ``0.0`` when none failed.
       browsers: Connections to Chrome, opened by the first browser fetch.
+      extension: The connection to the paired profile, opened by the first
+        browser use of an ``extension`` session; closing it ends the session's
+        control there.
       tokens: Bearer tokens by service, with their monotonic expiry.
-      lock: Guards ``egress``, ``browsers``, and ``tokens``.
+      lock: Guards ``egress``, ``browsers``, ``extension``, and ``tokens``.
       gate: Paces each site and locks one that blocked this IP, for every
         caller on the host that shares its state.
 
@@ -71,6 +92,14 @@ class FetchSession:
 
     profiles: ProfileStore = field(default_factory=ProfileStore)
     gate: Gate = field(default_factory=FileGate)
+    browser_backend: BrowserBackend = field(
+        default_factory=lambda: _configured_backend(
+            os.environ.get("WESEARCH_BROWSER_BACKEND", "isolated"),
+        ),
+    )
+    browser_profile: str = field(
+        default_factory=lambda: os.environ.get("WESEARCH_BROWSER_PROFILE", ""),
+    )
     profile_dir: Path = field(
         default_factory=lambda: (
             data_dir() / "rekursiv-ai" / "wesearch" / "fetch-zendriver"
@@ -80,15 +109,79 @@ class FetchSession:
     egress: str = ""
     egress_retry_at: float = 0.0
     browsers: Shutdownable | None = None
+    extension: Shutdownable | None = None
     tokens: dict[str, tuple[str, float]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    _selections: dict[tuple[BrowserBackend, str], FetchSession] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        if self.browser_backend not in get_args(BrowserBackend):
+            raise ValueError(
+                f"Unknown browser backend {self.browser_backend!r}; "
+                f"choose one of {get_args(BrowserBackend)}.",
+            )
+        if self.browser_profile and self.browser_backend != "extension":
+            raise ValueError("A browser profile is chosen only for the extension.")
+
+    def select_browser(
+        self,
+        *,
+        backend: BrowserBackend | None = None,
+        profile: str = "",
+    ) -> FetchSession:
+        """Return this session or its reusable session for a browser selection.
+
+        Args:
+          backend: Override the current backend; a profile implies extension.
+          profile: Paired Chrome profile ID, or empty to use the backend default.
+
+        Returns:
+          session: The session for this selection, owned by this session.
+
+        """
+        chosen = backend or ("extension" if profile else self.browser_backend)
+        if chosen == "extension" and not profile and self.browser_backend == chosen:
+            profile = self.browser_profile
+        if (chosen, profile) == (self.browser_backend, self.browser_profile):
+            return self
+        key = (chosen, profile)
+        with self.lock:
+            if key not in self._selections:
+                self._selections[key] = FetchSession(
+                    profiles=self.profiles,
+                    gate=self.gate,
+                    browser_backend=chosen,
+                    browser_profile=profile,
+                    profile_dir=self.profile_dir,
+                    headless=self.headless,
+                    egress=self.egress,
+                    egress_retry_at=self.egress_retry_at,
+                )
+            return self._selections[key]
 
     def close(self) -> None:
-        """Close the browsers; a Chrome stays up for other processes."""
+        """Close the browsers and end this session's extension control.
+
+        A Chrome stays up for other processes, and the extension's tabs stay
+        open except the session's unkept temporary ones.
+        """
         with self.lock:
             browsers, self.browsers = self.browsers, None
-        if browsers is not None:
-            browsers.shutdown()
+            extension, self.extension = self.extension, None
+            selections = tuple(self._selections.values())
+            self._selections.clear()
+        with ExitStack() as cleanup:
+            for session in selections:
+                _ = cleanup.callback(session.close)
+            if extension is not None:
+                _ = cleanup.callback(extension.shutdown)
+            if browsers is not None:
+                browsers.shutdown()
 
     def __enter__(self) -> Self:
         return self
@@ -155,3 +248,14 @@ class Fetch(Protocol):
 
         """
         ...
+
+
+def _configured_backend(value: str) -> BrowserBackend:
+    """Return the backend ``WESEARCH_BROWSER_BACKEND`` names."""
+    if value == "extension":
+        return "extension"
+    if value == "isolated":
+        return "isolated"
+    raise ValueError(
+        f"WESEARCH_BROWSER_BACKEND is {value!r}; set it to isolated or extension.",
+    )

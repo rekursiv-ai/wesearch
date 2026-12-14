@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "wesearch browser bridge",
+  "description": "Lets wesearch sessions you connect drive tabs they open in this Chrome profile.",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjzVTyMg6058aSb9kz+KTF/DjeUSX18b92LpKtd7ASSvLYHcg5LLNM5oSxNz3aGAD/HnW+iKbcElxZe0GXRfUjWSX9tBEh6SUN/PdyTa+cV05USWPTqJCNYIYwz5LG7Xml55HMeH6cPkd9S+5x/pKt7qSQ2ClAn9xGlDXiUvvhyh+JL3pGYgCcInGIItgY9WByY9OrKNC6MteDE56/HTUMExBslWZ0isRj/s/g8uu3kB1wadCoUUl2FuKKRKXgRdYpM1tfGNsH7tkdzGnktaOy6s/6xZj4ec2OnZkvPJrZdBSVEBYtySw+cTB8C/ip6QdG31A8eXsmueKz4z9ktdFNQIDAQAB",
+  "minimum_chrome_version": "125",
+  "permissions": [
+    "bookmarks",
+    "debugger",
+    "declarativeNetRequest",
+    "downloads",
+    "history",
+    "nativeMessaging",
+    "notifications",
+    "sessions",
+    "storage",
+    "tabGroups",
+    "tabs",
+    "topSites",
+    "webNavigation"
+  ],
+  "host_permissions": ["<all_urls>"],
+  "icons": {"48": "icon.png"},
+  "background": {"service_worker": "background.js", "type": "module"},
+  "action": {"default_title": "wesearch", "default_popup": "popup.html", "default_icon": "icon.png"}
+}

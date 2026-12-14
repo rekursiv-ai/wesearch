@@ -1,0 +1,38 @@
+body {
+  font:
+    13px system-ui,
+    sans-serif;
+  width: 380px;
+  margin: 8px;
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+section {
+  border-top: 1px solid #ddd;
+  padding: 6px 0;
+}
+h2 {
+  font-size: 12px;
+  margin: 4px 0;
+}
+ul,
+ol {
+  margin: 0;
+  padding-left: 16px;
+}
+li {
+  margin: 2px 0;
+}
+.muted {
+  color: #666;
+  font-size: 11px;
+}
+button {
+  margin: 2px 4px 2px 0;
+}
+#status {
+  font-weight: 600;
+}

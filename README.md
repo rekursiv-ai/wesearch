@@ -85,9 +85,14 @@ wesearch/
 │   └── providers/   per-source backends (openalex, s2, searxng)
 ├── mcp/             the MCP surface; the only place the mcp SDK is imported
 │   └── server.py    wesearch-mcp, one tool per public function
-├── chrome/          real-browser fingerprints
+├── chrome/          real-browser fingerprints and the extension backend
 │   ├── capture.py   finds a usable (non-snap) Chrome
-│   └── headers.py   Chrome request headers (incl. x-browser-validation)
+│   ├── headers.py   Chrome request headers (incl. x-browser-validation)
+│   ├── extension/   the Manifest V3 extension a user connects a profile with
+│   ├── host.py      its native messaging host (python -m wesearch.chrome)
+│   ├── bridge.py    frames and pairing records between host and sessions
+│   ├── extension.py a session's connection; browser fetches in a temporary tab
+│   └── workflows.py consent-gated and document workflows
 ├── web.py           fetch_web(...): fetch + provider dispatch + extraction
 ├── profile.py       cross-process per-(egress_ip, domain) cookie jar
 └── scrape.py        get_element_content(html, selector)
@@ -138,6 +143,57 @@ learned to need the browser is re-probed after a week.
 
 Check backend health with `python -m wesearch.tools` (add `--processes 12` to load-test the
 shared browser).
+
+## Browser backends
+
+Every browser path -- the `"zendriver"` transport, `browser(...)`, and the MCP and
+agent tools built on them -- drives one backend, chosen per `FetchSession`:
+
+- **`isolated`** (default): wesearch's own managed Chrome profile, above. No setup.
+- **`extension`**: a running Chrome profile you connect through the wesearch
+  extension. Pages use that profile's sign-ins in place; no cookie, storage, or
+  password is copied out of it.
+
+Set `WESEARCH_BROWSER_BACKEND=extension` (and `WESEARCH_BROWSER_PROFILE=<id>` when
+several profiles are connected) for a default, or pass
+`FetchSession(browser_backend=..., browser_profile=...)`; an explicit choice wins
+for that session. An unavailable backend is an error: nothing falls back to the
+other backend or another profile. HTTP-only fetches never touch Chrome.
+
+Set up the extension backend (Linux, Google Chrome):
+
+1. `python -m wesearch.chrome install` registers the native messaging host for
+   the extension (`--user-data-dir` picks a Chrome other than Google Chrome's).
+2. In `chrome://extensions`, enable Developer mode and load the unpacked folder
+   it prints (`wesearch/chrome/extension`). No relaunch or debugging flag is needed.
+3. Open the extension in the profile to use, name it, and click **Connect this
+   profile**. `python -m wesearch.chrome profiles` lists connected profile ids.
+
+A session acts only on tabs it opened (in its own named tab group) or that you
+shared with it, and only on sites you approve in the extension; site approval
+is enforced on every request of those tabs, including redirects, frames, and
+subresources, and popups they open are closed. Chrome shows its own notice
+while a session's debugger is attached to a tab. Consent-gated workflows
+(focus, takeover, uploads, downloads, asset export, profile data, bookmarks,
+layout, notifications) answer `pending` until you decide in the extension.
+
+Chrome takes at most 1000 approved sites (its limit on regex rules); past that,
+no agent tab opens, rather than one opening without its site policy.
+
+The extension asks for `debugger`, `declarativeNetRequest`, `downloads`,
+`nativeMessaging`, `tabs`, `tabGroups`, `webNavigation`, `storage`, `history`,
+`bookmarks`, `sessions`, `topSites`, and `notifications`, with access to all
+sites; each is used only as described above.
+
+| Capability | `isolated` | `extension` |
+| --- | --- | --- |
+| tabs, open, navigate, inspect, scroll, click, fill, press, drag, screenshot, close | yes | yes |
+| mode change | yes | reports `headed`; refuses changes |
+| `workflow` operations (`browser(action="workflow", operation=...)`) | unsupported | yes |
+| Page-generated downloads (blob/data URLs) | -- | yes, when Chrome reports the download beginning in the tab's document |
+| WebMCP (`document.modelContext`) | -- | yes where Chrome exposes it (origin trial, or `chrome://flags/#enable-webmcp-testing`); else reported unavailable |
+| Browser root over direct DevTools | -- | refused: the profile is shared |
+| Tab previews | -- | the window's visible tab only; a background tab's preview is unavailable |
 
 ## API keys & configuration
 

@@ -1,24 +1,32 @@
-"""Interact with tabs in wesearch's persistent headed or headless Chrome.
+"""Interact with tabs in the Chrome a fetch session's browser backend selects.
 
-Calls share the fetch session's BrowserPool. Tabs belong to Chrome, survive
-calls and session disconnects, and close only through an explicit close action.
+The ``isolated`` backend is wesearch's persistent headed or headless Chrome:
+calls share the session's BrowserPool, and tabs belong to Chrome, survive calls
+and session disconnects, and close only through an explicit close action. The
+``extension`` backend is a Chrome profile the user paired: a session lists and
+acts on only the tabs it opened there, on sites the user approved in Chrome
+(:mod:`wesearch.chrome.extension`). Neither falls back to the other.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast, get_args
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Literal, TypedDict, cast, get_args
 
 import asyncio
 import base64
 import binascii
 import math
 import re
+import time
 
-from treekle import from_plain, json_dumps
+from treekle import PlainTree, from_plain, json_dumps
 
+from wesearch.chrome import extension, workflows
+from wesearch.chrome.extension import ExtensionConnection, ExtensionError
 from wesearch.fetch.common import pinned_host
 from wesearch.fetch.fetch import egress_ip
 from wesearch.fetch.gate import gated
@@ -70,6 +78,7 @@ BrowserAction = Literal[
     "screenshot",
     "close",
     "mode",
+    "workflow",
 ]
 BrowserMode = Literal["headed", "headless"]
 BrowserKey = Literal[
@@ -107,7 +116,7 @@ class BrowserElement:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BrowserResult:
-    """Tabs, a bounded page inspection, or a PNG screenshot."""
+    """Tabs, a bounded page inspection, a PNG screenshot, or a workflow's data."""
 
     tab: BrowserTab | None = None
     tabs: tuple[BrowserTab, ...] = ()
@@ -117,6 +126,7 @@ class BrowserResult:
     screenshot: bytes = b""
     mode: BrowserMode | None = None
     restarted: bool = False
+    data: dict[str, PlainTree] = field(default_factory=dict)
 
 
 def browser(
@@ -145,6 +155,8 @@ def browser(
     only_matching: bool = False,
     max_count: int = 0,
     multiline: bool = False,
+    operation: str = "",
+    params: Mapping[str, PlainTree] = MappingProxyType({}),
     session: FetchSession | None = None,
 ) -> BrowserResult:
     """Interact with shared Chrome; change its mode only with restart consent.
@@ -152,8 +164,9 @@ def browser(
     Args:
       action: List tabs, open or navigate a page, inspect it, click or fill a
         control, press a key, drag a control, scroll down one screen, capture a
-        screenshot, close a tab, or control mode.
-      tab_id: Stable target id; required except for tabs, open, and mode.
+        screenshot, close a tab, control mode, or run a workflow.
+      tab_id: Stable target id; required except for tabs, open, and mode, and
+        optional for a workflow that acts on the profile rather than a tab.
       url: Public HTTP(S) destination; required for open/navigate only.
       selector: CSS selector; required for click/fill/press/drag. For
         inspect/scroll, returns each match's numbered text instead of the page
@@ -183,10 +196,15 @@ def browser(
         (``rg -o``).
       max_count: With ``pattern``: stop after this many lines; 0 for no cap.
       multiline: With ``pattern``: a match may span lines (``rg -U``).
+      operation: For ``workflow``, which one; see
+        :mod:`wesearch.chrome.workflows`. The extension backend runs them;
+        the isolated backend reports them unsupported.
+      params: For ``workflow``, the operation's arguments.
       session: Existing fetch session; omitted uses wesearch's shared session.
 
     Returns:
-      result: Stable tab identity and inspected controls, tab listing, or PNG bytes.
+      result: Stable tab identity and inspected controls, tab listing, PNG
+        bytes, or a workflow's data.
 
     Raises:
       ValueError: Arguments do not describe a valid action.
@@ -195,6 +213,10 @@ def browser(
 
     """
     drag = _Drag(to_selector=to_selector, dx=dx, dy=dy)
+    if bool(operation) != (action == "workflow"):
+        raise ValueError("operation is required only for workflow.")
+    if params and action != "workflow":
+        raise ValueError("params are accepted only for workflow.")
     _validate(
         action,
         tab_id=tab_id,
@@ -230,13 +252,44 @@ def browser(
     if url:
         pinned_host(url, allow_private_hosts=False)
     session = session or default_session()
-    pool = zendriver.get_browser_pool(session)
+    if action == "workflow" and session.browser_backend != "extension":
+        raise BrowserError(
+            f"Browser workflow {operation} is not supported by the isolated "
+            "backend; select the extension backend.",
+        )
     with (
         gated(url, egress=egress_ip(session), gate=session.gate)
         if url
         else nullcontext()
     ):
         try:
+            if action == "workflow":
+                return BrowserResult(
+                    data=workflows.run(
+                        extension.connection(session),
+                        operation,
+                        tab_id=tab_id,
+                        params=dict(params),
+                        timeout_sec=timeout_sec,
+                    ),
+                )
+            if session.browser_backend == "extension":
+                return _perform_extension(
+                    extension.connection(session),
+                    action,
+                    tab_id=tab_id,
+                    url=url,
+                    selector=selector,
+                    text=text,
+                    key=key,
+                    drag=drag,
+                    mode=mode,
+                    restart=restart,
+                    max_chars=max_chars,
+                    timeout_sec=timeout_sec,
+                    query=query,
+                )
+            pool = zendriver.get_browser_pool(session)
             return pool.run(
                 _perform(
                     pool,
@@ -260,6 +313,14 @@ def browser(
             raise BrowserError(
                 f"Browser {action} timed out after {timeout_sec:g} seconds.",
             ) from error
+        except ExtensionError as error:
+            if error.code == "navigation":
+                raise FetchError(url, error.status, {}, str(error).encode()) from error
+            if error.code == "timeout":
+                raise BrowserError(
+                    f"Browser {action} timed out after {timeout_sec:g} seconds.",
+                ) from error
+            raise BrowserError(str(error)) from error
         except (BrowserError, FetchError, ValueError):
             raise
         except zendriver.BrowserUnavailableError as error:
@@ -294,7 +355,9 @@ def _validate(
         raise ValueError("mode and restart are accepted only for mode.")
     if restart and mode is None:
         raise ValueError("restart requires an explicit mode.")
-    if bool(tab_id) != (action not in ("tabs", "open", "mode")):
+    if action != "workflow" and bool(tab_id) != (
+        action not in ("tabs", "open", "mode")
+    ):
         raise ValueError("tab_id is required only for actions on an existing tab.")
     if bool(url) != (action in ("open", "navigate")):
         raise ValueError("url is required only for open/navigate.")
@@ -438,6 +501,217 @@ async def _perform(
                 await pool.freeze_unseen(chrome, busy=str(tab.target_id))
 
 
+def _perform_extension(
+    connected: ExtensionConnection,
+    action: BrowserAction,
+    *,
+    tab_id: str,
+    url: str,
+    selector: str,
+    text: str,
+    key: str,
+    drag: _Drag,
+    mode: BrowserMode | None,
+    restart: bool,
+    max_chars: int,
+    timeout_sec: float,
+    query: Query | None,
+) -> BrowserResult:
+    """Run ``action`` in the paired profile, in a tab this session owns."""
+    if action == "mode":
+        if mode is not None or restart:
+            raise BrowserError(
+                "The extension backend drives a profile the user runs; it reports "
+                "headed and cannot change Chrome's mode.",
+            )
+        return BrowserResult(mode="headed")
+    call = _Call(connected=connected, deadline=time.monotonic() + timeout_sec)
+    if action == "tabs":
+        listed = from_plain(connected.call("tabs", {}, timeout_sec=timeout_sec), _Tabs)
+        return BrowserResult(tabs=tuple(_tab(t) for t in listed["tabs"]))
+    if action == "close":
+        closed = connected.call("tab.close", {"tab": tab_id}, timeout_sec=timeout_sec)
+        return BrowserResult(tab=_tab(from_plain(closed, _TabInfo)))
+    if action in ("open", "navigate"):
+        loaded = from_plain(
+            call(f"tab.{action}", url=url, **({"tab": tab_id} if tab_id else {})),
+            _TabInfo,
+        )
+        tab_id = loaded["tab"]
+    elif action == "scroll":
+        call(
+            "tab.evaluate",
+            tab=tab_id,
+            expression=_scroll_script(),
+            await_promise=True,
+        )
+    elif action in ("click", "fill", "press", "drag"):
+        _control_extension(
+            call,
+            action,
+            tab_id,
+            selector,
+            text=text,
+            key=key,
+            drag=drag,
+        )
+    if action == "screenshot":
+        shot = call("tab.screenshot", tab=tab_id)
+        try:
+            image = base64.b64decode(str(shot["png"]), validate=True)
+        except binascii.Error as error:
+            raise BrowserError(
+                "Browser screenshot failed: invalid image encoding.",
+            ) from error
+        info = from_plain(call("tab.info", tab=tab_id), _TabInfo)
+        return BrowserResult(tab=_tab(info), screenshot=image)
+    call("tab.ready", tab=tab_id)
+    script = (
+        _matches_script(selector)
+        if selector and action in ("inspect", "scroll")
+        else _inspect_script()
+    )
+    page = call("tab.evaluate", tab=tab_id, expression=script)["value"]
+    snapshot = (
+        _matched(page)
+        if selector and action in ("inspect", "scroll")
+        else from_plain(page, _Snapshot)
+    )
+    info = from_plain(call("tab.info", tab=tab_id), _TabInfo)
+    shown = snapshot.text if query is None else _grep_now(snapshot.text, query)
+    return BrowserResult(
+        tab=BrowserTab(tab_id=tab_id, url=info["url"], title=snapshot.title),
+        text=shown[:max_chars],
+        elements=snapshot.elements if query is None else (),
+        truncated=len(shown) > max_chars,
+    )
+
+
+def _control_extension(
+    call: _Call,
+    action: BrowserAction,
+    tab_id: str,
+    selector: str,
+    *,
+    text: str,
+    key: str,
+    drag: _Drag,
+) -> None:
+    """Act on the one element ``selector`` names with trusted browser input."""
+    target = _located(call, tab_id, selector, action)
+    if action == "fill":
+        if not _editable(
+            tag=target.tag,
+            kind=target.type,
+            readonly=target.readonly,
+            disabled=target.disabled,
+        ):
+            raise BrowserError("Fill requires an editable text input or textarea.")
+        events: list[PlainTree] = [
+            {"kind": "key", "key": "Backspace"},
+            {"kind": "text", "text": text},
+        ]
+    elif action == "press":
+        events = [{"kind": "key", "key": key}]
+    elif action == "click":
+        x, y = target.x, target.y
+        events = [
+            {"kind": "mouse", "type": "mouseMoved", "x": x, "y": y},
+            *(
+                {
+                    "kind": "mouse",
+                    "type": kind,
+                    "x": x,
+                    "y": y,
+                    "button": "left",
+                    "buttons": buttons,
+                    "click_count": 1,
+                }
+                for kind, buttons in (("mousePressed", 1), ("mouseReleased", 0))
+            ),
+        ]
+    else:
+        end = (
+            _located(call, tab_id, drag.to_selector, action)
+            if drag.to_selector
+            else target
+        )
+        call(
+            "tab.drag",
+            tab=tab_id,
+            start=[target.x, target.y],
+            end=[end.x + drag.dx, end.y + drag.dy],
+            steps=25,
+        )
+        return
+    call("tab.input", tab=tab_id, events=events)
+
+
+def _located(
+    call: _Call,
+    tab_id: str,
+    selector: str,
+    action: BrowserAction,
+) -> _Located:
+    """Return the one element ``selector`` matches, focused and scrolled into view."""
+    found = from_plain(
+        call("tab.evaluate", tab=tab_id, expression=_locate_script(selector))["value"],
+        _Located,
+    )
+    if not found.valid:
+        raise BrowserError("Browser selector is not valid CSS.")
+    if found.count != 1:
+        raise BrowserError(
+            "Browser selector must match exactly one element; inspect the tab again.",
+        )
+    if not found.rendered:
+        raise BrowserError(f"Browser {action} target is not rendered; inspect again.")
+    return found
+
+
+def _locate_script(selector: str) -> str:
+    return f"""(function __wesearchLocate() {{
+  let found;
+  try {{ found = [...document.querySelectorAll({json_dumps(selector)})]; }}
+  catch (error) {{ return {{ valid: false, count: 0, rendered: false, x: 0, y: 0, tag: '', type: '', readonly: false, disabled: false }}; }}
+  const el = found[0];
+  if (found.length !== 1) return {{ valid: true, count: found.length, rendered: false, x: 0, y: 0, tag: '', type: '', readonly: false, disabled: false }};
+  el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
+  if (typeof el.focus === 'function') el.focus();
+  const box = el.getBoundingClientRect();
+  const rendered = el.getClientRects().length > 0 && box.width > 0 && box.height > 0;
+  return {{
+    valid: true, count: 1, rendered,
+    x: box.left + box.width / 2, y: box.top + box.height / 2,
+    tag: el.tagName, type: el.getAttribute('type') || '',
+    readonly: el.hasAttribute('readonly'), disabled: el.hasAttribute('disabled'),
+  }};
+}})()"""
+
+
+def _grep_now(text: str, query: Query) -> str:
+    """Return the lines of ``text`` that ``query`` selects, as Grep prints them."""
+    try:
+        lines = grep_text(text, query)
+    except GrepError as error:
+        raise ValueError(str(error)) from error
+    return "\n".join(lines) or "(no matches)"
+
+
+def _editable(*, tag: str, kind: str, readonly: bool, disabled: bool) -> bool:
+    """Whether a control takes typed text: a writable text input or textarea."""
+    return (
+        tag in ("INPUT", "TEXTAREA")
+        and not readonly
+        and not disabled
+        and kind in ("", "text", "search", "tel", "url", "email", "password", "number")
+    )
+
+
+def _tab(info: _TabInfo) -> BrowserTab:
+    return BrowserTab(tab_id=info["tab"], url=info["url"], title=info["title"])
+
+
 async def _control(
     tab: Tab,
     action: BrowserAction,
@@ -552,12 +826,11 @@ async def _drag_step(
 
 
 async def _fill(tab: Tab, element: Element, text: str) -> None:
-    if (
-        element.node_name not in ("INPUT", "TEXTAREA")
-        or "readonly" in element.attrs
-        or "disabled" in element.attrs
-        or element.attrs.get("type", "")
-        not in ("", "text", "search", "tel", "url", "email", "password", "number")
+    if not _editable(
+        tag=element.node_name,
+        kind=cast(str, element.attrs.get("type", "")),
+        readonly="readonly" in element.attrs,
+        disabled="disabled" in element.attrs,
     ):
         raise BrowserError("Fill requires an editable text input or textarea.")
     await element.apply("(el) => el.select()")
@@ -566,20 +839,18 @@ async def _fill(tab: Tab, element: Element, text: str) -> None:
 
 
 async def _grepped(text: str, query: Query) -> str:
-    """Return the lines of ``text`` that ``query`` selects, as Grep prints them."""
-    try:
-        lines = await asyncio.to_thread(grep_text, text, query)
-    except GrepError as error:
-        raise ValueError(str(error)) from error
-    return "\n".join(lines) or "(no matches)"
+    """Return :func:`_grep_now` of ``text`` off the event loop."""
+    return await asyncio.to_thread(_grep_now, text, query)
 
 
 async def _matches(tab: Tab, selector: str) -> _Snapshot:
     """Return each match's visible text, numbered, without the page's controls."""
-    found = from_plain(
-        cast(object, await tab.evaluate(_matches_script(selector))),
-        _Matches,
-    )
+    return _matched(cast(object, await tab.evaluate(_matches_script(selector))))
+
+
+def _matched(evaluated: object) -> _Snapshot:
+    """Return what :func:`_matches_script` evaluated to, as numbered text."""
+    found = from_plain(evaluated, _Matches)
     if not found.valid:
         raise BrowserError("Browser selector is not valid CSS.")
     return _Snapshot(
@@ -600,26 +871,27 @@ def _matches_script(selector: str) -> str:
 
 async def _scroll(tab: Tab) -> None:
     """Scroll down one screen; return once the page grows or two seconds pass."""
-    await tab.evaluate(
-        r"""new Promise(resolve => {
+    await tab.evaluate(_scroll_script(), await_promise=True)
+
+
+def _scroll_script() -> str:
+    return r"""new Promise(resolve => {
   const height = document.documentElement.scrollHeight;
   window.scrollBy(0, Math.round(window.innerHeight * 0.9));
   let polls = 0;
   const poll = () => (document.documentElement.scrollHeight !== height || ++polls >= 8)
     ? resolve(null) : setTimeout(poll, 250);
   setTimeout(poll, 250);
-})""",
-        await_promise=True,
-    )
+})"""
 
 
 async def _inspect(tab: Tab) -> _Snapshot:
     """Return the page's text and its visible controls."""
-    return from_plain(
-        cast(
-            object,
-            await tab.evaluate(
-                r"""(() => {
+    return from_plain(cast(object, await tab.evaluate(_inspect_script())), _Snapshot)
+
+
+def _inspect_script() -> str:
+    return r"""(() => {
   const unique = s => document.querySelectorAll(s).length === 1;
   const named = node => {
     if (node.id && unique('#' + CSS.escape(node.id))) return '#' + CSS.escape(node.id);
@@ -656,11 +928,7 @@ async def _inspect(tab: Tab) -> _Snapshot:
   const body = document.body ? document.body.cloneNode(true) : document.createElement('div');
   body.querySelectorAll('input,textarea,script,style,noscript').forEach(el => el.remove());
   return { title: document.title, text: body.textContent || '', elements };
-})()""",
-            ),
-        ),
-        _Snapshot,
-    )
+})()"""
 
 
 async def _screenshot(tab: Tab) -> bytes:
@@ -738,3 +1006,45 @@ class _Matches:
     title: str
     texts: tuple[str, ...]
     valid: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Call:
+    """Runs extension operations under one action's deadline."""
+
+    connected: ExtensionConnection
+    deadline: float
+
+    def __call__(self, op: str, **params: PlainTree) -> dict[str, PlainTree]:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        return self.connected.call(
+            op,
+            {**params, "deadline_ms": round(left * 1000)},
+            # Past the extension's own deadline, so it reports the timeout.
+            timeout_sec=left + 5,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Located:
+    valid: bool
+    count: int
+    rendered: bool
+    x: float
+    y: float
+    tag: str
+    type: str
+    readonly: bool
+    disabled: bool
+
+
+class _TabInfo(TypedDict):
+    tab: str
+    url: str
+    title: str
+
+
+class _Tabs(TypedDict):
+    tabs: list[_TabInfo]

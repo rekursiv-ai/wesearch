@@ -758,7 +758,16 @@ def test_browser_forwards_all_arguments_and_returns_native_image(
     }
     result = asyncio.run(server.mcp.call_tool("web_browser", arguments))
     assert isinstance(result, mcp_types.CallToolResult)
-    assert seen == [{**arguments, "mode": None, "restart": False, "session": None}]
+    assert seen == [
+        {
+            **arguments,
+            "mode": None,
+            "restart": False,
+            "operation": "",
+            "params": {},
+            "session": None,
+        },
+    ]
     assert cast(object, result.structured_content) == {
         "tab": None,
         "tabs": [],
@@ -767,6 +776,7 @@ def test_browser_forwards_all_arguments_and_returns_native_image(
         "truncated": True,
         "mode": None,
         "restarted": False,
+        "data": {},
     }
     images = [
         part for part in result.content if isinstance(part, mcp_types.ImageContent)
@@ -779,6 +789,40 @@ def test_browser_forwards_all_arguments_and_returns_native_image(
         for part in result.content
         if isinstance(part, mcp_types.TextContent)
     )
+
+
+def test_browser_forwards_a_workflow_and_returns_its_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict[str, object]] = []
+
+    def act(action: str, **kwargs: object) -> BrowserResult:
+        seen.append({"action": action, **kwargs})
+        return BrowserResult(data={"outcome": "pending", "request": 2})
+
+    monkeypatch.setattr(browser, "browser", act)
+    result = asyncio.run(
+        server.mcp.call_tool(
+            "web_browser",
+            {
+                "action": "workflow",
+                "tab_id": "t",
+                "operation": "focus",
+                "params": {"reason": "sign in"},
+                "backend": "extension",
+                "profile": "work",
+            },
+        ),
+    )
+    assert isinstance(result, mcp_types.CallToolResult)
+    assert seen[0]["operation"] == "focus"
+    assert seen[0]["params"] == {"reason": "sign in"}
+    session = seen[0]["session"]
+    assert isinstance(session, FetchSession)
+    assert (session.browser_backend, session.browser_profile) == ("extension", "work")
+    structured = cast(object, result.structured_content)
+    assert isinstance(structured, dict)
+    assert structured["data"] == {"outcome": "pending", "request": 2}
 
 
 def test_browser_surfaces_errors(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -26,6 +26,7 @@ def test_browser_data_carries_the_inspection_but_not_the_screenshot() -> None:
         screenshot=b"\x89PNG",
         mode="headless",
         restarted=True,
+        data={"outcome": "pending", "request": 1},
     )
 
     assert browser_data(result) == {
@@ -47,6 +48,7 @@ def test_browser_data_carries_the_inspection_but_not_the_screenshot() -> None:
         "truncated": True,
         "mode": "headless",
         "restarted": True,
+        "data": {"outcome": "pending", "request": 1},
     }
 
 

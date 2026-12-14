@@ -201,6 +201,90 @@ class TestFetchEntryAndGate:
             )
 
 
+class TestBrowserBackend:
+    """Every browser path of a session takes its backend; HTTP paths take none."""
+
+    @pytest.fixture(name="paired")
+    def paired_fixture(self) -> Iterator[FetchSession]:
+        session = FetchSession(egress=_EGRESS, browser_backend="extension")
+        yield session
+        session.close()
+
+    @pytest.mark.parametrize(
+        ("transport", "curl_body"),
+        [
+            ("zendriver", b""),
+            ("curl-then-zendriver", b"wall"),
+            ("curl-then-zendriver", _APP_SHELL),
+        ],
+        ids=["explicit", "escalated", "shell"],
+    )
+    def test_an_extension_session_renders_only_in_its_profile(
+        self,
+        paired: FetchSession,
+        transport: Transport,
+        curl_body: bytes,
+    ) -> None:
+        rendered = b"<html><body>" + b"signed in " * 100 + b"</body></html>"
+
+        def wall_on_curl(body: bytes) -> None:
+            if body == b"wall":
+                raise PuzzleChallengeError("challenge")
+
+        request = RequestParams(
+            policy=PolicyParams(transport=transport),
+            observe=ObserveParams(body_validator=wall_on_curl),
+        )
+        with (
+            patch("wesearch.fetch.fetch.fetch_curl", return_value=curl_body),
+            patch.object(transport_routing, "remember_zendriver_domain"),
+            patch.object(zendriver, "fetch_zendriver") as isolated,
+            patch(
+                "wesearch.chrome.extension.fetch_extension",
+                return_value=rendered,
+            ) as profile,
+        ):
+            assert (
+                fetch.fetch("https://x.example/", request=request, session=paired)
+                == rendered
+            )
+        isolated.assert_not_called()
+        assert profile.call_args.args == ("https://x.example/",)
+        assert profile.call_args.kwargs["session"] is paired
+
+    def test_an_unavailable_profile_is_never_replaced_by_the_isolated_chrome(
+        self,
+        paired: FetchSession,
+    ) -> None:
+        with (
+            patch.object(zendriver, "fetch_zendriver") as isolated,
+            patch(
+                "wesearch.chrome.extension.fetch_extension",
+                side_effect=zendriver.BrowserUnavailableError("not connected"),
+            ),
+            pytest.raises(zendriver.BrowserUnavailableError, match="not connected"),
+        ):
+            fetch.fetch(
+                "https://x.example/",
+                request=RequestParams(policy=PolicyParams(transport="zendriver")),
+                session=paired,
+            )
+        isolated.assert_not_called()
+
+    def test_an_http_fetch_never_reaches_chrome(self, paired: FetchSession) -> None:
+        with (
+            patch("wesearch.fetch.fetch.fetch_curl", return_value=b"ok"),
+            patch("wesearch.chrome.extension.connection") as connect,
+            patch("wesearch.chrome.extension.fetch_extension") as profile,
+        ):
+            assert (
+                fetch.fetch("https://x.example/", request=_curl(), session=paired)
+                == b"ok"
+            )
+        connect.assert_not_called()
+        profile.assert_not_called()
+
+
 class TestResolveTransport:
     """``resolve_transport`` maps ``auto``, learned domains, and missing curl."""
 
