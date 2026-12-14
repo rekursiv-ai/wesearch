@@ -362,6 +362,7 @@ _CONTROLS = b"""<html><head><title>Controls</title></head><body>
 <input id="slider" type="range" min="0" max="100" value="0" style="width:200px"
   oninput="document.getElementById('out').textContent = 'slid:' + this.value">
 <p id="out">idle</p><article>first post</article><article>second post</article>
+<button aria-label="Quoted &quot;label&quot;&#10;with a &#92; slash">Multiline label</button>
 <div style="height:3000px"></div><p>bottom</p>
 </body></html>"""
 
@@ -403,6 +404,14 @@ def _common_actions(session: FetchSession, page: Site) -> None:
     tab = _tab_id(opened)
     assert "alpha line" in opened.text
     assert {e.selector for e in opened.elements} >= {"#name", "#go", "#slider"}
+    (labelled,) = [e for e in opened.elements if e.label.startswith('Quoted "label"')]
+    matched_label = browser.browser(
+        "inspect",
+        tab_id=tab,
+        selector=labelled.selector,
+        session=session,
+    )
+    assert matched_label.text == "[1] Multiline label"
     bounded = browser.browser("inspect", tab_id=tab, max_chars=5, session=session)
     assert len(bounded.text) == 5
     assert bounded.truncated

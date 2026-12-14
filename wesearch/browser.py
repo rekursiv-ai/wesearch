@@ -898,7 +898,7 @@ def _inspect_script() -> str:
     const tag = node.tagName.toLowerCase();
     for (const name of ['data-testid', 'aria-label', 'name', 'href']) {
       const value = node.getAttribute(name);
-      const s = value && tag + '[' + name + '="' + value.replace(/["\\]/g, '\\$&') + '"]';
+      const s = value && tag + '[' + name + '="' + CSS.escape(value) + '"]';
       if (s && unique(s)) return s;
     }
     return '';
