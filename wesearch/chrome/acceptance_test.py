@@ -1083,7 +1083,6 @@ def test_page_assets_export_from_chrome_without_a_request(
     )
     assert all("sig=" not in str(a["source"]) for a in assets)
     script = next(a for a in assets if str(a["source"]).endswith("/b.js"))
-    requested = len(page.requests)
     denied = _granted(
         profile,
         session,
@@ -1097,7 +1096,9 @@ def test_page_assets_export_from_chrome_without_a_request(
     bundle = Path(str(exported["bundle"]))
     assert json.loads((bundle / "manifest.json").read_text())[0]["file"] == "b.js"
     assert (bundle / "b.js").read_bytes() == b"var b = 1;"
-    assert len(page.requests) == requested
+    # The page's own loads run on past the listing: Chrome fetches the favicon,
+    # and the text/plain image a second time, at no fixed point.
+    assert [p for p in page.paths() if p.startswith("/b.js")] == ["/b.js"]
     browser.browser("navigate", tab_id=tab, url=f"{page.origin}/", session=session)
     stale = _granted(profile, session, "export_assets", tab=tab, ids=[script["id"]])
     assert stale["items"] == [{"id": script["id"], "status": "expired"}]
