@@ -854,8 +854,6 @@ def test_fetch_imports_and_resolves_stdlib_without_curl_cffi(
     ``curl_cffi`` module is dropped, any import of ``curl_cffi`` raises, and the
     fetch package is imported anew; all of it is put back after.
     """
-    # A fresh wesearch is set on loop as it imports.
-    monkeypatch.setattr(sys.modules["loop"], "wesearch", sys.modules["wesearch"])
     for name in [*sys.modules]:
         if name.partition(".")[0] == "curl_cffi" or name.startswith("wesearch"):
             monkeypatch.delitem(sys.modules, name)
