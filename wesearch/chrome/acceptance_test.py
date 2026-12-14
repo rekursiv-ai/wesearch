@@ -10,12 +10,14 @@ public host and ``127.0.0.2`` as the private destination the policy refuses.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, TypedDict, cast
+from unittest.mock import patch
 
 import json
 import os
 import signal
 import struct
+import subprocess
 import threading
 import time
 import zlib
@@ -31,6 +33,7 @@ from wesearch.fetch.common import pinned_host
 from wesearch.fetch.transport import zendriver
 from wesearch.fetch.transport.zendriver import BrowserUnavailableError
 from wesearch.fetch.types import FetchSession, ValidatedHost
+from wesearch.lib.userdirs import RUNTIME_DIR_VARIABLE
 from wesearch.types.errors import FetchError
 from wesearch.types.params import PolicyParams, RequestParams, RetryParams
 
@@ -109,7 +112,15 @@ def test_pairing_then_an_approved_open_reads_only_the_owned_tab(
     site: Callable[..., Site],
     sessions: Callable[..., FetchSession],
 ) -> None:
-    profile = chrome_profile("a")
+    with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as launch:
+        profile = chrome_profile("a")
+    assert launch.call_args is not None
+    environ = cast(dict[str, str], launch.call_args.kwargs["env"])
+    assert environ["DISPLAY"] == profile.display
+    assert not {"WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"} & environ.keys()
+    runtime = Path(environ[RUNTIME_DIR_VARIABLE])
+    assert runtime.is_relative_to(profile.directory.parent.parent)
+    assert environ["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={runtime / 'bus'}"
     page = site()
     page.pages["/"] = (
         200,
@@ -367,6 +378,7 @@ _CONTROLS = b"""<html><head><title>Controls</title></head><body>
 </body></html>"""
 
 
+@pytest.mark.usefixtures("chrome_test_desktop")
 @pytest.mark.parametrize("backend", ["isolated", "extension"])
 def test_the_common_actions_behave_alike_on_both_backends(
     *,
