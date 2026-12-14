@@ -9,6 +9,7 @@ import os
 import socket
 import stat
 import struct
+import sys
 
 import pytest
 
@@ -98,6 +99,19 @@ def test_peer_uid_names_the_other_processs_user() -> None:
     ours, theirs = socket.socketpair()
     with ours, theirs:
         assert bridge.peer_uid(ours) == os.getuid()
+
+
+def test_mac_peer_uid_uses_local_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    def credentials(sock: socket.socket, level: int, option: int, size: int) -> bytes:
+        del sock
+        assert (level, option) == (0, 1)
+        return struct.pack("=II", 0, 501).ljust(size, b"\0")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(socket.socket, "getsockopt", credentials)
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        assert bridge.peer_uid(ours) == 501
 
 
 def test_a_pairing_is_private_to_its_user_and_read_back() -> None:

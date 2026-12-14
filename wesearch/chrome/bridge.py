@@ -29,6 +29,7 @@ import os
 import re
 import socket
 import struct
+import sys
 import tempfile
 
 from treekle import PlainTree, json_dumps, json_loads, to_plain
@@ -222,6 +223,11 @@ def peer_uid(sock: socket.socket | TransportSocket) -> int:
       uid: The peer's user id, as the kernel reports it.
 
     """
+    if sys.platform == "darwin":
+        # Darwin's SOL_LOCAL/LOCAL_PEERCRED returns xucred: version, then uid.
+        credentials = sock.getsockopt(0, 1, 128)
+        _, uid = struct.unpack_from("=II", credentials)
+        return uid
     credentials = sock.getsockopt(
         socket.SOL_SOCKET,
         socket.SO_PEERCRED,

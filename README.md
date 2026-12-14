@@ -160,15 +160,32 @@ several profiles are connected) for a default, or pass
 for that session. An unavailable backend is an error: nothing falls back to the
 other backend or another profile. HTTP-only fetches never touch Chrome.
 
-Set up the extension backend (Linux, Google Chrome):
+With wesearch installed, run `python -m wesearch.chrome install`.
+On Linux, the default installs a signed Chrome extension through Chrome policy
+so the debugger banner does not appear. It needs Google Chrome and OpenSSL,
+and asks before using `sudo`. It installs only wesearch.
 
-1. `python -m wesearch.chrome install` registers the native messaging host for
-   the extension (`--user-data-dir` picks a Chrome other than Google Chrome's).
-2. In `chrome://extensions`, enable Developer mode and load the unpacked folder
-   it prints (`wesearch/chrome/extension`). No relaunch or debugging flag
-   is needed.
-3. Open the extension in the profile to use, name it, and click **Connect this
-   profile**. `python -m wesearch.chrome profiles` lists connected profile ids.
+1. Run the install command. Open `chrome://policy` and click **Reload policies**.
+2. Disable any old unpacked wesearch copy. Open the managed wesearch popup in
+   the profile you want and click **Connect this profile**.
+3. Run `python -m wesearch.chrome profiles` to check the connection.
+
+Add `--unpacked` to register the host without `sudo` or policy changes. On
+Linux or macOS, use **Load unpacked** at `chrome://extensions` and select the
+folder the command prints. Chrome shows its debugging notice in this mode.
+Banner-free install from a local CRX is not supported by this command on
+macOS. Chrome requires managed deployment for off-store force-install there.
+
+The command prints the per-user native-host registration it writes. The
+registration's `path` names the launcher. Managed mode also writes
+`/etc/opt/chrome/policies/managed/rekursiv-wesearch.json`, `wesearch.crx` and
+`updates.xml` under `/etc/opt/chrome/wesearch`, and keeps the signing key in
+`rekursiv-ai/secrets/chrome-wesearch.pem` under the user's configuration folder.
+To undo either mode, run `python -m wesearch.chrome uninstall`. It removes
+the registration and launcher, and asks before using `sudo` to remove the policy
+and package files. Then reload `chrome://policy`, and remove any unpacked copy at
+`chrome://extensions`. It keeps the signing key, so a reinstall keeps the same
+extension ID.
 
 A session acts only on tabs it opened (in its own named tab group) or that you
 shared with it, and only on sites you approve in the extension; site approval
