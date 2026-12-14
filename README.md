@@ -165,7 +165,8 @@ Set up the extension backend (Linux, Google Chrome):
 1. `python -m wesearch.chrome install` registers the native messaging host for
    the extension (`--user-data-dir` picks a Chrome other than Google Chrome's).
 2. In `chrome://extensions`, enable Developer mode and load the unpacked folder
-   it prints (`wesearch/chrome/extension`). No relaunch or debugging flag is needed.
+   it prints (`wesearch/chrome/extension`). No relaunch or debugging flag
+   is needed.
 3. Open the extension in the profile to use, name it, and click **Connect this
    profile**. `python -m wesearch.chrome profiles` lists connected profile ids.
 
