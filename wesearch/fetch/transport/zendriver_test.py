@@ -1011,6 +1011,7 @@ def _real_chrome_when_marked(
     """Give a test marked ``browser_zendriver`` a real Chrome, paged in already."""
     if cast(pytest.Item, request.node).get_closest_marker("browser_zendriver") is None:
         return
+    request.getfixturevalue("chrome_test_desktop")
     # The stubs first, so these undo them rather than the other way round.
     request.getfixturevalue("_stub_browser_discovery")
     _undo_browser_stubs(monkeypatch)

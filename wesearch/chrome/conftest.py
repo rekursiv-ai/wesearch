@@ -507,10 +507,12 @@ def display() -> Iterator[str]:
 def chrome_profile(
     tmp_path: Path,
     display: str,
+    request: pytest.FixtureRequest,
 ) -> Iterator[Callable[..., ChromeProfile]]:
     """Launch disposable profiles with the extension; stop them after the test."""
     if sys.platform != "linux":
         pytest.skip("The extension backend is built and tested on Linux first.")
+    request.getfixturevalue("chrome_test_desktop")
     launched: list[ChromeProfile] = []
 
     def launch(
