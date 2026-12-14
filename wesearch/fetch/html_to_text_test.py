@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from wesearch.fetch.html_to_text import html_to_text
+from wesearch.fetch.html_to_text import html_to_text, import_trafilatura
 from wesearch.types.params import Extractor
 
 
@@ -191,6 +191,22 @@ def test_trafilatura_scores_away_content_html2text_keeps() -> None:
     page = _MW_PAGE.read_text(errors="replace")
     assert _PRONUNCIATION in html_to_text(page)
     assert _PRONUNCIATION not in html_to_text(page, extractor="trafilatura")
+
+
+def test_trafilatura_is_imported_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The cache is per process: another file's test may have filled it first.
+    import_trafilatura.cache_clear()
+    imported = Mock()
+    monkeypatch.setattr(
+        "wesearch.fetch.html_to_text.importlib",
+        Mock(import_module=imported),
+    )
+    try:
+        import_trafilatura()
+        import_trafilatura()
+    finally:
+        import_trafilatura.cache_clear()
+    imported.assert_called_once_with("trafilatura")
 
 
 @pytest.mark.cli_python_subprocess
