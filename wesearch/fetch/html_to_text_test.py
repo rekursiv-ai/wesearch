@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import subprocess
 import sys
+import warnings
 
 import pytest
 
@@ -196,7 +197,7 @@ def test_trafilatura_scores_away_content_html2text_keeps() -> None:
 def test_trafilatura_is_imported_once(monkeypatch: pytest.MonkeyPatch) -> None:
     # The cache is per process: another file's test may have filled it first.
     import_trafilatura.cache_clear()
-    imported = Mock()
+    imported = Mock(side_effect=_warn_as_the_socks_probe)
     monkeypatch.setattr(
         "wesearch.fetch.html_to_text.importlib",
         Mock(import_module=imported),
@@ -223,6 +224,18 @@ def test_trafilatura_imports_with_warnings_as_errors() -> None:
         check=False,
     )
     assert ran.returncode == 0, ran.stderr
+
+
+def _warn_as_the_socks_probe(name: str) -> None:
+    """Warn as urllib3 does when trafilatura probes for PySocks."""
+    del name
+    warnings.warn_explicit(
+        "SOCKS support in urllib3 requires the installation of optional dependencies",
+        UserWarning,
+        filename="socks.py",
+        lineno=1,
+        module="urllib3.contrib.socks",
+    )
 
 
 if __name__ == "__main__":
