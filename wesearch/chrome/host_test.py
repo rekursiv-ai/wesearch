@@ -13,6 +13,8 @@ import functools
 import io
 import json
 import os
+import re
+import secrets
 import shutil
 import socket
 import stat
@@ -163,7 +165,10 @@ async def test_a_hello_for_another_profile_is_refused(
     paired: tuple[host.Host, _Extension],
 ) -> None:
     routed, _ = paired
-    with pytest.raises(bridge.BridgeError, match="profile"):
+    with pytest.raises(
+        bridge.BridgeError,
+        match=r"^The extension changed its profile id\.$",
+    ):
         await routed.on_extension(
             {"type": "hello", "profile": "fedcba9876543210", "label": "Other"},
         )
@@ -232,7 +237,8 @@ async def test_calls_route_back_to_their_own_session_only(
     forwarded = await extension.next("call")
     assert forwarded.get("session") == first_id
     assert forwarded.get("op") == "tabs"
-    assert forwarded.get("call") != 7
+    # The host numbers its own calls from one: two opens, then this one.
+    assert forwarded.get("call") == 3
     await routed.on_extension(
         {
             "type": "result",
@@ -445,6 +451,7 @@ async def test_a_session_that_hangs_up_mid_open_is_forgotten_with_its_questions(
 ) -> None:
     routed, extension = paired
     assert routed.pairing is not None
+    assert routed.open_timeout_sec == 10.0
     routed.open_timeout_sec = 0.01
     client = await _connect(routed)
     await client.send({"type": "hello", "token": routed.pairing.token, "label": "x"})
@@ -562,6 +569,41 @@ async def test_run_serves_the_extension_until_it_goes() -> None:
             to_host.feed_eof()
             await serving
     assert bridge.paired_profiles() == ()
+
+
+@pytest.mark.asyncio
+async def test_run_withdraws_the_profile_while_a_session_is_still_connected() -> None:
+    to_host = asyncio.StreamReader()
+    extension = _Extension()
+    to_host.feed_data(
+        bridge.encode({"type": "hello", "profile": _PROFILE, "label": "Work"})
+        + bridge.encode({"type": "decide", "session": "none", "request": 1}),
+    )
+    serving = asyncio.create_task(host.run(to_host, extension.send))
+    try:
+        await extension.next("decision")
+        (pairing,) = bridge.paired_profiles()
+        reader, writer = await asyncio.open_unix_connection(path=pairing.address)
+        client = _Client(reader, writer)
+        await client.send({"type": "hello", "token": pairing.token})
+        request = await extension.next("call")
+        to_host.feed_data(
+            bridge.encode(
+                {"type": "result", "call": request.get("call", 0), "ok": True},
+            ),
+        )
+        assert await client.receive() is not None
+        to_host.feed_eof()
+        async with asyncio.timeout(2):
+            await serving
+        assert bridge.paired_profiles() == ()
+        assert await client.receive() is None
+        with pytest.raises(ConnectionRefusedError):
+            await asyncio.open_unix_connection(path=pairing.address)
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        serving.cancel()
 
 
 @pytest.mark.asyncio
@@ -900,10 +942,36 @@ async def test_mac_host_socket_uses_a_private_path(
         )
         address = Path(routed.address)
         assert address.is_absolute()
+        assert address.name == "host.sock"
+        assert address.parent.name.startswith("wesearch-")
         assert stat.S_IMODE(address.parent.stat().st_mode) == 0o700
     finally:
         await routed.close()
     assert not address.parent.exists()
+
+
+def test_linux_host_socket_is_an_abstract_name_with_128_random_bits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    routed = host.Host(to_extension=_Extension().send)
+    assert re.fullmatch(r"\0rekursiv-ai-wesearch-[0-9a-f]{32}", routed.address)
+
+
+@pytest.mark.asyncio
+async def test_the_session_token_holds_32_random_bytes_whatever_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(secrets, "DEFAULT_ENTROPY", 16)
+    routed = host.Host(to_extension=_Extension().send)
+    try:
+        await routed.on_extension(
+            {"type": "hello", "profile": _PROFILE, "label": "Work"},
+        )
+        assert routed.pairing is not None
+        assert len(base64.urlsafe_b64decode(routed.pairing.token + "=")) == 32
+    finally:
+        await routed.close()
 
 
 def test_the_profiles_command_lists_connected_profiles(

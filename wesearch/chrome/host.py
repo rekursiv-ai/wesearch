@@ -213,15 +213,12 @@ class Host:
 
     def _hello(self, profile: str, label: str) -> None:
         if self.pairing is not None and profile != self.pairing.profile:
-            # pragma: no mutate[diagnostic-text] start -- Only a person reads it.
             raise bridge.BridgeError("The extension changed its profile id.")
-            # pragma: no mutate end
         self.pairing = Pairing(
             profile=profile,
             label=label,
             address=self.address,
-            # 32 random bytes, the module's default entropy.
-            token=self.pairing.token if self.pairing else secrets.token_urlsafe(),
+            token=self.pairing.token if self.pairing else secrets.token_urlsafe(32),
             pid=os.getpid(),
         )
         bridge.write_pairing(self.pairing)
@@ -400,13 +397,15 @@ async def run(
     except OSError:
         await routed.close()
         raise
-    async with server:
-        try:
-            await routed.on_extension(first)
-            while (frame := await bridge.read_frame(stdin)) is not None:
-                await routed.on_extension(frame)
-        finally:
-            await routed.close()
+    # Not ``async with server``: leaving it waits for every open session, so
+    # a host whose extension has gone would live on, deaf, until the last
+    # session hung up. The pairing is withdrawn before the socket closes.
+    async with contextlib.AsyncExitStack() as stack:
+        stack.callback(server.close)
+        stack.push_async_callback(routed.close)
+        await routed.on_extension(first)
+        while (frame := await bridge.read_frame(stdin)) is not None:
+            await routed.on_extension(frame)
 
 
 def extension_key() -> str:
@@ -418,7 +417,7 @@ def extension_key() -> str:
 def extension_id(key: str) -> str:
     """Return the id Chrome gives an extension whose manifest holds ``key``."""
     digest = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
-    return digest.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
+    return "".join(chr(ord("a") + int(digit, 16)) for digit in digest)
 
 
 def install(

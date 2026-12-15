@@ -179,9 +179,9 @@ macOS. Chrome requires managed deployment for off-store force-install there.
 The command prints the per-user native-host registration it writes. The
 registration's `path` names the launcher. Managed mode also writes
 `/etc/opt/chrome/policies/managed/rekursiv-wesearch.json`,
-`/etc/opt/chrome/wesearch/wesearch.crx` and `/etc/opt/chrome/wesearch/updates.xml`,
-and keeps the signing key in `rekursiv-ai/secrets/chrome-wesearch.pem` under the
-user's configuration folder.
+`/etc/opt/chrome/wesearch/wesearch.crx` and
+`/etc/opt/chrome/wesearch/updates.xml`, and keeps the signing key in
+`rekursiv-ai/secrets/chrome-wesearch.pem` under the user's configuration folder.
 To undo either mode, run `python -m wesearch.chrome uninstall`. It removes
 the registration and launcher, and asks before using `sudo` to remove the policy
 and package files. Then reload `chrome://policy`, and remove any unpacked copy at
