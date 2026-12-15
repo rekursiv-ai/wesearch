@@ -600,6 +600,8 @@ def test_documents_are_inspected_and_located_without_secrets(
     session = sessions(profile.connect("A"))
     profile.allow(session, page.origin)
     tab = _tab_id(_opened(session, f"{page.origin}/"))
+    # Opening returns once the page is interactive; the frame loads after.
+    _flow(session, "wait", tab=tab, until="load")
     snapshot = _flow(session, "snapshot", tab=tab)
     assert "hunter2" not in json_dumps(snapshot)
     nodes = from_plain(snapshot["nodes"], list[dict[str, PlainTree]])
