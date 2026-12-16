@@ -360,11 +360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rows: list[tuple[Page, list[Score]]] = []
     for page in pages:
         try:
-            html = cached_html(
-                page,
-                cache_dir=flags.cache_dir,
-                refresh=bool(flags.refresh),  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
-            )
+            html = cached_html(page, cache_dir=flags.cache_dir, refresh=flags.refresh)
         except Exception as error:  # noqa: BLE001 -- one unreachable page must not end the run.
             print(f"\n{page.slug}: UNAVAILABLE: {error}")
             continue

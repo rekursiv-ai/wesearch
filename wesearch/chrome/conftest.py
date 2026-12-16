@@ -95,7 +95,9 @@ class ChromeProfile:
         self._start()
         self.extension_id = self._load()
         if self.extension_id != host.EXTENSION_ID:
-            raise ValueError("Expected self.extension_id == host.EXTENSION_ID.")
+            raise ValueError(
+                f"Extension loaded as {self.extension_id}, not {host.EXTENSION_ID}.",
+            )
 
     def restart(self) -> None:
         """Quit Chrome and start it again on the same profile, as a person would."""
