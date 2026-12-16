@@ -1943,7 +1943,33 @@ def test_page_download_declines_an_unrelated_url_before_claiming_the_match(
         )
         is True
     )
+    probe_before = [
+        (t["targetId"], t["type"], t["url"])
+        for t in from_plain(
+            profile.send("Target.getTargets")["targetInfos"],
+            list[dict[str, PlainTree]],
+        )
+        if t["type"] in ("service_worker", "worker", "shared_worker")
+    ]
+    probe_t0 = time.monotonic()
     result = _granted(profile, session, "download", tab=tab, locator={"css": "#make"})
+    probe_elapsed = time.monotonic() - probe_t0
+    probe_after = [
+        (t["targetId"], t["type"], t["url"])
+        for t in from_plain(
+            profile.send("Target.getTargets")["targetInfos"],
+            list[dict[str, PlainTree]],
+        )
+        if t["type"] in ("service_worker", "worker", "shared_worker")
+    ]
+    probe_flag = profile.evaluate(
+        worker,
+        "chrome.downloads.search({}).then(d => [typeof globalThis.unrelatedDownloadClaimed, String(globalThis.unrelatedDownloadClaimed), chrome.downloads.onDeterminingFilename.hasListeners(), d.map(x => [x.filename, x.state, x.startTime])])",
+    )
+    with Path("/opt/scratch/runs/ws_flake/log.txt").open("a") as probe_log:
+        probe_log.write(
+            f"{probe_before!r}|{probe_after!r}|{probe_elapsed:.2f}|{probe_flag!r}|{result!r}\n",
+        )
     assert profile.evaluate(worker, "globalThis.unrelatedDownloadClaimed") is False
     assert result["outcome"] == "completed"
     artifact = from_plain(result["artifact"], _Artifact)
