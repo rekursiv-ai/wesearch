@@ -362,8 +362,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.17.dev25+g2b7e9c8c3"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#2b7e9c8c3e56e9b0b662ccd7f96bbb4cddcc5d7a" }
+version = "0.1.17.dev26+g59a3d70bd"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#59a3d70bd44d13240567e14f9fb217d9a1380950" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },

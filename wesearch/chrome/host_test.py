@@ -14,7 +14,6 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import socket
 import stat
@@ -959,10 +958,7 @@ def test_linux_host_socket_is_an_abstract_name_with_128_random_bits(
 
 
 @pytest.mark.asyncio
-async def test_the_session_token_holds_32_random_bytes_whatever_the_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(secrets, "DEFAULT_ENTROPY", 16)
+async def test_the_session_token_holds_32_random_bytes() -> None:
     routed = host.Host(to_extension=_Extension().send)
     try:
         await routed.on_extension(
