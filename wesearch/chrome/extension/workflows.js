@@ -17,6 +17,7 @@ import {
   forget,
   originOf,
   post,
+  prepareInput,
   randomHex,
   record,
   Refusal,
@@ -839,7 +840,11 @@ async function pointer(session, params, kind) {
       });
     }
   }
-  await send(entry, "Emulation.setFocusEmulationEnabled", { enabled: true });
+  await within(
+    Date.now() + Number(params.deadline_ms || 30000),
+    prepareInput(entry),
+    entry,
+  );
   for (const event of events) await send(entry, "Input.dispatchMouseEvent", event);
   return { x, y };
 }
@@ -849,6 +854,11 @@ async function typeInto(session, params) {
   await attach(entry);
   if (params.locator)
     await page(session, params, `__ws.focus(${JSON.stringify(spec(params))})`);
+  await within(
+    Date.now() + Number(params.deadline_ms || 30000),
+    prepareInput(entry),
+    entry,
+  );
   for (const char of String(params.text || "")) {
     await send(entry, "Input.dispatchKeyEvent", {
       type: "keyDown",
@@ -908,6 +918,11 @@ async function shortcut(session, params) {
   if (!key) throw new Refusal("invalid", "Name a key.");
   const code = key.length === 1 ? `Key${key.toUpperCase()}` : key;
   const keyCode = key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0;
+  await within(
+    Date.now() + Number(params.deadline_ms || 30000),
+    prepareInput(entry),
+    entry,
+  );
   await send(entry, "Input.dispatchKeyEvent", {
     type: "rawKeyDown",
     key,
@@ -1315,6 +1330,7 @@ export function newEntry(tabId, handle, kind) {
     children: new Map(),
     epoch: 0,
     world: null,
+    prepared: "",
     viewport: null,
     suspended: false,
     paused: false,

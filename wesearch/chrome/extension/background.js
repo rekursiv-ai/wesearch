@@ -999,6 +999,26 @@ async function readyState(entry, states) {
   }
 }
 
+// Focus emulation shows a background tab to its renderer, which then defers
+// compositor commits until its first contentful paint or a timeout (paint
+// holding); Chrome drops input sent meanwhile, so a mousedown can vanish and
+// its click never happen. A composited animation finishes only once commits
+// flow (crbug.com/41481669); a paint entry is no signal, as a page revealed by
+// a composited animation records none. Paint holding follows a navigation, so
+// each document waits once; repeated waits measured 1-2 s each.
+async function prepareInput(entry) {
+  await send(entry, "Page.setWebLifecycleState", { state: "active" }).catch(() => {});
+  await send(entry, "Emulation.setFocusEmulationEnabled", { enabled: true });
+  if (entry.prepared === entry.loader) return;
+  const loader = entry.loader;
+  await send(entry, "Runtime.evaluate", {
+    expression:
+      "document.documentElement.animate([{ opacity: 1 }, { opacity: 1 }], 1).finished",
+    awaitPromise: true,
+  });
+  entry.prepared = loader;
+}
+
 async function until(predicate, entry) {
   while (!predicate()) {
     if (!entry.attached)
@@ -1066,10 +1086,7 @@ async function input(session, params) {
   await within(
     deadline,
     (async () => {
-      await send(entry, "Page.setWebLifecycleState", { state: "active" }).catch(
-        () => {},
-      );
-      await send(entry, "Emulation.setFocusEmulationEnabled", { enabled: true });
+      await prepareInput(entry);
       for (const event of params.events || []) {
         if (event.kind === "mouse") {
           await send(entry, "Input.dispatchMouseEvent", {
@@ -1127,7 +1144,7 @@ async function drag(session, params) {
     await within(
       deadline,
       (async () => {
-        await send(entry, "Emulation.setFocusEmulationEnabled", { enabled: true });
+        await prepareInput(entry);
         await showCursor(entry, sx, sy);
         await send(entry, "Input.dispatchMouseEvent", {
           type: "mouseMoved",
@@ -1407,6 +1424,7 @@ export {
   forget,
   originOf,
   post,
+  prepareInput,
   randomHex,
   readyState,
   record,
