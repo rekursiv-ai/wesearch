@@ -787,7 +787,7 @@ default-groups = ["dev", "default-cuda"]
 conflicts = [[
     {extra = "cpu"},
     {extra = "cu126"},
-    # {extra = "cu128"},  # Retired in the root pyproject.toml.
+    {extra = "cu128"},  # Not Recommended; see project.optional-dependencies.
     {extra = "cu130"},
     {extra = "cu132"},
     {extra = "cu134"},
@@ -795,7 +795,7 @@ conflicts = [[
     {group = "default-cuda"},
     {extra = "cpu"},
     {extra = "cu126"},
-    # {extra = "cu128"},  # Retired in the root pyproject.toml.
+    {extra = "cu128"},  # Not Recommended; see project.optional-dependencies.
     {extra = "cu130"},
     {extra = "cu134"},
 ]]
