@@ -296,6 +296,7 @@ class _FakeTab:
         }
         self.continued_requests: list[str] = []
         self.failed_requests: list[str] = []
+        self.request_failed = asyncio.Event()
         self.event_tasks: set[asyncio.Task[object]] = set()
         self._paused_events: list[object] = list(paused_events or [])
         self._responses: list[object] = list(responses or [])
@@ -445,6 +446,7 @@ class _FakeTab:
             self.continued_requests.append(request_id)
         elif method == "Fetch.failRequest" and request_id:
             self.failed_requests.append(request_id)
+            self.request_failed.set()
             refused = self._paused.get(request_id)
             if (
                 refused is not None
@@ -2885,8 +2887,10 @@ async def test_page_url_read_before_a_refused_document_s_error_page_commits() ->
                     resource_type=network.ResourceType.DOCUMENT,
                 ),
             )
-            for _ in range(32):
-                await asyncio.sleep(0)
+            # The refusal waits on the host lookup's worker thread, so no count of
+            # yields is enough on a loaded host.
+            async with asyncio.timeout(1):
+                await tab.request_failed.wait()
             assert tab.failed_requests == ["req-1"]
             assert await guard.page_url() == "https://public.example/"
             await guard.drain()
