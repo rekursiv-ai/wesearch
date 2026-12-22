@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import abc
 from pathlib import Path
-from threading import Barrier, Thread
+from threading import Barrier, Lock, Thread
 from typing import TYPE_CHECKING, cast, override
 from unittest.mock import Mock, PropertyMock, patch
 from urllib.parse import urlparse
@@ -543,17 +543,48 @@ class _Server(ThreadingHTTPServer):
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _Answer)
+        self._lock = Lock()
+        self._connections: set[socket.socket] = set()
+
+    @override
+    def process_request(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: tuple[str, int] | str,
+    ) -> None:
+        assert isinstance(request, socket.socket)
+        with self._lock:
+            self._connections.add(request)
+        super().process_request(request, client_address)
+
+    @override
+    def shutdown_request(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+    ) -> None:
+        assert isinstance(request, socket.socket)
+        with self._lock:
+            self._connections.discard(request)
+        super().shutdown_request(request)
+
+    def hang_up(self) -> None:
+        """End every kept-alive connection, so its thread stops waiting to read."""
+        with self._lock:
+            connections = list(self._connections)
+        for connection in connections:
+            with suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
 
 
 class _Answer(BaseHTTPRequestHandler):
     """Answers ``/fail`` with 500, ``/hop`` with a redirect to ``/ok``, others 200.
 
-    Kept alive, as real servers keep it, so a handle left open holds its socket;
-    one left idle past ``timeout`` is hung up on, so the server still stops.
+    Kept alive, as real servers keep it, so a handle left open holds its socket.
+    No read deadline: a loaded client can take long to send its request, and a
+    deadline hung up on it first. ``_Server.hang_up`` ends idle connections.
     """
 
     protocol_version = "HTTP/1.1"
-    timeout = 0.02
 
     def do_GET(self) -> None:
         if self.path == "/hop":
@@ -585,7 +616,7 @@ def _serving() -> Generator[_Server]:
     finally:
         server.shutdown()
         thread.join(timeout=5)
-        # Joins each connection's thread, which ends once its client hangs up.
+        server.hang_up()
         server.server_close()
 
 
