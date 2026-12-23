@@ -970,7 +970,13 @@ def test_a_takeover_hands_the_tab_to_the_user_and_back(
         "user.value = 'ada'; pass.value = 's3cret-pw'; code.value = '424242';"
         " go.click(); true",
     )
-    profile.wait(lambda: page.paths()[-1].startswith("/account"))
+    # The site sees the request before Chrome commits the page, and until then the tab
+    # still names the old one.
+    profile.wait(
+        lambda: any(
+            url.startswith(f"{page.origin}/account") for url in profile.page_urls()
+        ),
+    )
     profile.click(f"resume:{request}")
     resumed = _flow(session, "resume", tab=tab)
     assert resumed["outcome"] == "completed"
