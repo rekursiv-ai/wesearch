@@ -226,6 +226,14 @@ class ChromeProfile:
             int,
         )
 
+    def page_urls(self) -> list[str]:
+        """Return the URL each open page has committed."""
+        targets = from_plain(
+            self.send("Target.getTargets")["targetInfos"],
+            list[_Target],
+        )
+        return [target["url"] for target in targets if target["type"] == "page"]
+
     def attach(self, url: str) -> str:
         """Return a DevTools session on the open page at ``url``: the user's view."""
         targets = from_plain(
