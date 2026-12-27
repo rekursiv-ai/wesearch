@@ -31,6 +31,9 @@ def test_default_path_uses_per_user_state() -> None:
     expected = state_dir() / "rekursiv-ai" / "wesearch" / "zendriver-domains.txt"
     assert expected.is_file()
     assert "walled.example" in expected.read_text().split()
+    # macOS resolves any spelling of a path; a listing shows the one written.
+    for entry in (expected, expected.parent, expected.parent.parent):
+        assert entry.name in [child.name for child in entry.parent.iterdir()]
 
 
 def test_default_remember_does_not_modify_bundled_manifest() -> None:

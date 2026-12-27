@@ -331,7 +331,7 @@ async def freeze(tab: zendriver.Tab) -> None:
 
 
 async def open_agent_tab(browser: zendriver.Browser) -> zendriver.Tab:
-    """Open a blank tab that :func:`open_window` knows is an agent's, not the user's.
+    """Open a background tab that :func:`open_window` knows is an agent's.
 
     A site loaded in a user's tab is unlocked; one loaded in an agent's is not,
     or a blocked fetch would lift its own block.
@@ -340,10 +340,36 @@ async def open_agent_tab(browser: zendriver.Browser) -> zendriver.Tab:
       browser: The connected Chrome.
 
     Returns:
-      tab: The new tab, at ``about:blank``.
+      tab: The new tab, at ``about:blank#wesearch-agent``.
 
     """
-    return await _new_tab(browser, _AGENT_TAB)
+    devtools = browser.connection
+    if devtools is None:
+        raise BrowserUnavailableError("The browser has no DevTools connection.")
+    # Browser.get always selects the new tab, even in a shared visible window.
+    create = zendriver.cdp.target.create_target
+    try:
+        target_id = await devtools.send(create(_AGENT_TAB, background=True))
+    except connection.ProtocolException as error:
+        if "no browser is open" not in str(error):
+            raise
+        target_id = await devtools.send(
+            create(_AGENT_TAB, background=True, new_window=True),
+        )
+    # Chrome may announce about:blank before the agent marker commits.
+    try:
+        async with asyncio.timeout_at(asyncio.get_running_loop().time() + 10):
+            while True:
+                await browser.update_targets()
+                for tab in browser.tabs:
+                    if tab.target_id == target_id and tab.url == _AGENT_TAB:
+                        return tab
+                await browser.wait(0.05)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(1):
+                await devtools.send(zendriver.cdp.target.close_target(target_id))
+        raise
 
 
 def open_window(url: str, *, profile_dir: Path, gate: Gate) -> None:
@@ -612,16 +638,17 @@ class BrowserPool:
                 )
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join()
+        self._tab_locks.clear()
         # Zendriver's asyncio_atexit makes ``close`` run the loop, which fails on
-        # a thread with a loop of its own running, as a caller's often has.
-        try:
-            with (
-                asyncio.Runner(loop_factory=lambda: self._loop) as runner,
-                ThreadPoolExecutor(thread_name_prefix="loop-web-close") as closer,
-            ):
+        # a thread with a loop of its own running, as a caller's often has. At
+        # interpreter exit no loop runs, and Python has shut down its executors.
+        with asyncio.Runner(loop_factory=lambda: self._loop) as runner:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            with ThreadPoolExecutor(thread_name_prefix="loop-web-close") as closer:
                 closer.submit(runner.close).result()
-        finally:
-            self._tab_locks.clear()
 
     async def _freeze_live(self, browser: zendriver.Browser) -> None:
         """Freeze every tab this process left running, seen or not."""

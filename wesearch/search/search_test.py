@@ -974,7 +974,7 @@ _HIT = SearchResult(url="https://hit.example/", title="hit", snippet="")
 
 
 class TestSearchFallbackChain:
-    """An unnamed backend walks the chain; one failure never fails the search."""
+    """An unnamed backend walks the chain until the first hit."""
 
     def _chain(
         self,
@@ -1081,20 +1081,52 @@ class TestSearchFallbackChain:
             search("q")
         assert reached == ["searxng"]
 
-    @pytest.mark.parametrize("failure", [[], FetchError("https://searx", 503, {}, b"")])
-    def test_every_failure_is_named_when_the_whole_chain_fails(
+    @pytest.mark.parametrize(
+        "chain",
+        [("searxng", "duckduckgo"), ("duckduckgo", "searxng")],
+    )
+    def test_empty_and_blocked_is_a_partial_failure(
         self,
-        failure: list[SearchResult] | FetchError,
+        chain: tuple[str, str],
     ) -> None:
+        outcomes = {
+            "searxng": list[SearchResult](),
+            "duckduckgo": PuzzleChallengeError("challenge"),
+        }
+        context, reached = self._chain(**{name: outcomes[name] for name in chain})
+        with context, pytest.raises(SearchError) as raised:
+            search("q")
+        assert reached == list(chain)
+        assert str(raised.value).startswith("partial search failure: ")
+        assert "searxng: no results" in str(raised.value)
+        assert "duckduckgo: challenge" in str(raised.value)
+
+    @pytest.mark.parametrize("chain", [("searxng", "brave"), ("brave", "searxng")])
+    def test_empty_and_unconfigured_names_the_missing_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        chain: tuple[str, str],
+    ) -> None:
+        monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+        with (
+            patch("wesearch.search.search.DEFAULT_SEARCH_CHAIN", chain),
+            patch("wesearch.search.search.searxng", return_value=[]),
+            pytest.raises(SearchError, match="partial") as raised,
+        ):
+            search("q", cache_ttl_sec=0)
+        assert "brave: BRAVE_API_KEY" in str(raised.value)
+        assert "searxng: no results" in str(raised.value)
+
+    def test_every_failure_is_named_when_the_whole_chain_fails(self) -> None:
         context, _ = self._chain(
-            searxng=failure,
+            searxng=FetchError("https://searx", 503, {}, b""),
             duckduckgo=PuzzleChallengeError("challenge"),
         )
         with context, pytest.raises(SearchError) as raised:
             search("q")
-        assert "every search backend failed" in str(raised.value)
-        assert "searxng:" in str(raised.value)
-        assert "duckduckgo:" in str(raised.value)
+        assert str(raised.value).startswith("every search backend failed: searxng: ")
+        assert "searxng: HTTP 503" in str(raised.value)
+        assert "; duckduckgo: challenge" in str(raised.value)
 
     def test_a_cached_answer_skips_the_backend(self) -> None:
         context, reached = self._chain(duckduckgo=[_HIT])
@@ -1113,6 +1145,14 @@ class TestSearchFallbackChain:
         assert [call.kwargs["ttl_sec"] for call in cache.call_args_list] == [
             3600.0,
         ] * 4 + [0]
+        # Every process on the host hashes this key; renaming a field splits the cache.
+        assert cache.call_args_list[0].args[0] == {
+            "backend": "duckduckgo",
+            "query": "q",
+            "num_results": 10,
+            "categories": "general",
+            "headers": {"Accept-Language": "en"},
+        }
 
     def test_unknown_backend_message_is_exact(self) -> None:
         with pytest.raises(ValueError, match=r"^Unknown backend: 'bogus'$"):
@@ -1150,7 +1190,7 @@ class TestSessionArg:
                 stack.enter_context(
                     patch(f"wesearch.search.search.{name}", runner(name)),
                 )
-            search("q", session=session, cache_ttl_sec=0)
+            assert search("q", session=session, cache_ttl_sec=0) == []
         assert seen == dict.fromkeys(DEFAULT_SEARCH_CHAIN, session)
 
 

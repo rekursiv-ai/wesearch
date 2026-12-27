@@ -284,6 +284,7 @@ class _FakeTab:
         self._parsing = parsing
         self._href = href
         self.target_id = _TAB_ID
+        self.url = "about:blank"
         self.closed = False
         self.navigations: list[str] = []
         self.navigation_error: str | None = None
@@ -544,13 +545,23 @@ class _FakeConnection:
         self.handlers: dict[type[object], list[Callable[..., object]]] = {}
         self.cookies = _FakeCookieJar([])
         self.user_agent = "Mozilla/5.0 Chrome/156.0.0.0"
+        self.created: list[dict[str, object]] = []
+        self.closed_targets: list[str] = []
 
     async def send(
         self,
         command: Generator[dict[str, object], object, object],
-    ) -> list[_FakeCookie] | tuple[str, str, str, str, str] | None:
+    ) -> list[_FakeCookie] | tuple[str, str, str, str, str] | target.TargetID | None:
         payload = next(command)
         method = payload["method"]
+        if method == "Target.closeTarget":
+            self.closed_targets.append(
+                from_plain(payload["params"], dict[str, str])["targetId"],
+            )
+            return None
+        if method == "Target.createTarget":
+            self.created.append(from_plain(payload["params"], dict[str, object]))
+            return target.TargetID(_TAB_ID)
         if method == "Browser.getVersion":
             return "1.3", "Chrome/156", "revision", self.user_agent, "js"
         if method == "Storage.getCookies":
@@ -608,6 +619,12 @@ class _FakeBrowser:
         self.stop_calls: int = 0
         self.last_tab: _FakeTab | None = None
         self.tabs: list[_FakeTab] = []
+
+    async def update_targets(self) -> None:
+        url = from_plain(self.connection.created[-1]["url"], str)
+        tab = await self.get(url, new_tab=True)
+        tab.url = url
+        self.tabs.append(tab)
 
     async def get(self, url: str, new_tab: bool = False) -> _FakeTab:
         assert new_tab is True
@@ -1673,6 +1690,9 @@ def test_load_opens_the_agent_tab_before_the_requested_url() -> None:
     browser = _FakeBrowser()
     _load_page(browser, url)
     assert browser.gets == ["about:blank#wesearch-agent"]
+    assert browser.connection.created == [
+        {"url": "about:blank#wesearch-agent", "background": True},
+    ]
     assert browser.last_tab is not None
     assert browser.last_tab.navigations == [url]
 
@@ -1710,10 +1730,10 @@ async def test_a_chrome_with_no_window_open_gets_a_new_window() -> None:
     A new tab needs a window to open in; a new window does not.
     """
     browser = _WindowlessBrowser()
-    await zendriver.open_agent_tab(cast(Browser, browser))
+    await zendriver._new_tab(cast(Browser, browser), "about:blank")
     assert browser.opened == [
-        ("about:blank#wesearch-agent", True, False),
-        ("about:blank#wesearch-agent", False, True),
+        ("about:blank", True, False),
+        ("about:blank", False, True),
     ]
 
 
@@ -1721,8 +1741,111 @@ async def test_a_chrome_with_no_window_open_gets_a_new_window() -> None:
 async def test_any_other_refusal_to_open_a_tab_is_raised() -> None:
     browser = _WindowlessBrowser(message="Target closed")
     with pytest.raises(ProtocolException, match="Target closed"):
-        await zendriver.open_agent_tab(cast(Browser, browser))
+        await zendriver._new_tab(cast(Browser, browser), "about:blank")
     assert len(browser.opened) == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_tab_requires_devtools() -> None:
+    with pytest.raises(
+        zendriver.BrowserUnavailableError,
+        match=r"^The browser has no DevTools connection\.$",
+    ):
+        await zendriver.open_agent_tab(cast(Browser, _ConnectionlessBrowser()))
+
+
+@pytest.mark.asyncio
+async def test_agent_waits_for_its_own_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    browser = _FakeBrowser()
+    other = _tab_showing("other", "visible")
+    other.url = "about:blank#wesearch-agent"
+    opening = _FakeTab(content="", href="")
+    browser.tabs = [other, opening]
+    refresh = AsyncMock(side_effect=[None, None])
+
+    async def update() -> None:
+        await refresh()
+        if refresh.await_count == 2:
+            opening.url = other.url
+
+    wait = AsyncMock()
+    budgets: list[float] = []
+    timeout_at = asyncio.timeout_at
+
+    def record(when: float) -> asyncio.Timeout:
+        budgets.append(when - asyncio.get_running_loop().time())
+        return timeout_at(when)
+
+    monkeypatch.setattr(browser, "update_targets", update)
+    monkeypatch.setattr(browser, "wait", wait, raising=False)
+    monkeypatch.setattr(asyncio, "timeout_at", record)
+    assert await zendriver.open_agent_tab(cast(Browser, browser)) is opening
+    assert opening.url == other.url
+    assert budgets == [pytest.approx(10.0, abs=0.5)]
+    wait.assert_awaited_once_with(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_interrupted_agent_open_closes_only_its_target(
+    monkeypatch: pytest.MonkeyPatch,
+    close_fails: bool,
+) -> None:
+    browser = _FakeBrowser()
+    send = browser.connection.send
+    budgets: list[float | None] = []
+    timeout = asyncio.timeout
+
+    async def close(command: Generator[dict[str, object], object, object]) -> object:
+        sent = await send(command)
+        if close_fails and browser.connection.closed_targets:
+            raise ConnectionError("closed")
+        return sent
+
+    def record(delay: float | None) -> asyncio.Timeout:
+        budgets.append(delay)
+        return timeout(delay)
+
+    monkeypatch.setattr(browser.connection, "send", close)
+    monkeypatch.setattr(browser, "update_targets", AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(asyncio, "timeout", record)
+    with pytest.raises(TimeoutError):
+        await zendriver.open_agent_tab(cast(Browser, browser))
+    assert browser.connection.closed_targets == [_TAB_ID]
+    assert budgets == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("windowless", [True, False])
+async def test_only_a_windowless_chrome_retries_in_background(
+    monkeypatch: pytest.MonkeyPatch,
+    windowless: bool,
+) -> None:
+    browser = _FakeBrowser()
+    error = _cdp_error(
+        "Target.createTarget",
+        params={},
+        message="no browser is open" if windowless else "Target closed",
+    )
+    calls: list[object] = []
+    send = browser.connection.send
+
+    async def create(command: Generator[dict[str, object], object, object]) -> object:
+        calls.append(await send(command))
+        if len(calls) == 1:
+            raise error
+        return calls[0]
+
+    monkeypatch.setattr(browser.connection, "send", create)
+    if windowless:
+        await zendriver.open_agent_tab(cast(Browser, browser))
+    else:
+        with pytest.raises(ProtocolException, match="Target closed"):
+            await zendriver.open_agent_tab(cast(Browser, browser))
+    first = {"url": "about:blank#wesearch-agent", "background": True}
+    assert browser.connection.created == (
+        [first, {**first, "newWindow": True}] if windowless else [first]
+    )
 
 
 def test_load_settles_on_half_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4655,8 +4778,10 @@ def test_pool_shutdown_skips_connectionless_without_skipping_the_next() -> None:
     assert browser.connection.closed
 
 
-def test_pool_shutdown_runs_close_on_named_thread(
+@pytest.mark.parametrize("nested", [False, True])
+def test_only_shutdown_under_a_running_loop_needs_an_executor(
     monkeypatch: pytest.MonkeyPatch,
+    nested: bool,
 ) -> None:
     pool = BrowserPool()
     names: list[str] = []
@@ -4666,9 +4791,15 @@ def test_pool_shutdown_runs_close_on_named_thread(
         names.append(threading.current_thread().name)
         close()
 
+    async def shutdown() -> None:
+        pool.shutdown()
+
     monkeypatch.setattr(pool._loop, "close", record_close)
-    pool.shutdown()
-    assert names == ["loop-web-close_0"]
+    if nested:
+        asyncio.run(shutdown())
+    else:
+        pool.shutdown()
+    assert names == ["loop-web-close_0" if nested else threading.current_thread().name]
 
 
 def test_pool_shutdown_raises_a_failed_loop_close_after_reaping(
