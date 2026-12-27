@@ -10,8 +10,8 @@ acts on only the tabs it opened there, on sites the user approved in Chrome
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypedDict, cast, get_args
@@ -728,7 +728,8 @@ async def _control(
     elif action == "fill":
         await _fill(tab, element, text)
     elif action == "drag":
-        await _drag(tab, element, drag)
+        async with _drawn(tab):
+            await _drag(tab, element, drag)
     else:
         name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", key).upper()
         await element.send_keys(keys.SpecialKeys[name])
@@ -932,12 +933,28 @@ def _inspect_script() -> str:
 
 
 async def _screenshot(tab: Tab) -> bytes:
+    async with _drawn(tab):
+        image = await tab.screenshot_b64(format="png")
     try:
-        return base64.b64decode(await tab.screenshot_b64(format="png"), validate=True)
+        return base64.b64decode(image, validate=True)
     except binascii.Error as error:
         raise BrowserError(
             "Browser screenshot failed: invalid image encoding.",
         ) from error
+
+
+# Focus emulation makes a background tab read ``visible`` and run
+# requestAnimationFrame, but once idle Chrome stops presenting its frames, and a
+# screenshot or a held drag waits on one (measured, Chrome 159). A screencast has
+# Chrome present them; selecting the tab would too, in front of the user.
+@asynccontextmanager
+async def _drawn(tab: Tab) -> AsyncGenerator[None]:
+    """Have Chrome draw ``tab`` meanwhile, in the background too."""
+    await tab.send(cdp.page.start_screencast(format_="jpeg"))
+    try:
+        yield
+    finally:
+        await tab.send(cdp.page.stop_screencast())
 
 
 async def _ready(tab: Tab) -> None:

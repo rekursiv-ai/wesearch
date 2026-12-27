@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from unittest.mock import AsyncMock
 
 import asyncio
 import base64
@@ -100,6 +101,7 @@ class _Tab:
         self.draggable = False
         self.drag_handlers: list[Callable[..., Awaitable[None]]] = []
         self.scrolls = 0
+        self.screencast: list[str] = []
         self.matched: list[str] = ["first post\nline two", "second post"]
         self.navigation_error = ""
         self.snapshot: dict[str, object] = {
@@ -127,6 +129,7 @@ class _Tab:
         self.pointer.append(("down", x, y))
 
     async def mouse_up(self, x: float, y: float) -> None:
+        self.screencast.append("drag")
         self.pointer.append(("up", x, y))
 
     async def evaluate(self, expression: str, *, await_promise: bool = False) -> object:
@@ -197,6 +200,9 @@ class _Tab:
         command: Generator[dict[str, object], object, object],
     ) -> tuple[int, list[page.NavigationEntry]] | None:
         payload = next(command)
+        if payload["method"] in ("Page.startScreencast", "Page.stopScreencast"):
+            self.screencast.append(str(payload["method"]))
+            return None
         if str(payload["method"]).startswith("Input.") and payload["method"] != (
             "Input.insertText"
         ):
@@ -217,6 +223,7 @@ class _Tab:
 
     async def screenshot_b64(self, *, format: str) -> str:
         assert format == "png"
+        self.screencast.append("screenshot")
         return self.image
 
     async def close(self) -> None:
@@ -1125,6 +1132,45 @@ def test_screenshot_returns_bytes_without_writing_a_file(
     assert result.tab.tab_id == "existing"
 
 
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("action", ["screenshot", "drag"])
+def test_an_action_that_waits_on_a_frame_has_chrome_draw_until_it_ends(
+    driver: tuple[_Pool, FetchSession],
+    monkeypatch: pytest.MonkeyPatch,
+    action: api.BrowserAction,
+    fails: bool,
+) -> None:
+    """Measured live, Chrome 159: an idle background tab is not drawn for either."""
+    pool, session = driver
+    tab = pool.chrome.tabs[0]
+    if fails:
+        monkeypatch.setattr(
+            tab,
+            "screenshot_b64" if action == "screenshot" else "mouse_down",
+            AsyncMock(side_effect=ConnectionError),
+        )
+        with pytest.raises(api.BrowserError, match=f"{action} failed"):
+            _frame_action(action, session=session)
+    else:
+        _frame_action(action, session=session)
+    assert tab.screencast == [
+        "Page.startScreencast",
+        *([] if fails else [action]),
+        "Page.stopScreencast",
+    ]
+
+
+def _frame_action(action: api.BrowserAction, *, session: FetchSession) -> None:
+    dragging = action == "drag"
+    api.browser(
+        action,
+        tab_id="existing",
+        selector="#email" if dragging else "",
+        dx=5 if dragging else 0,
+        session=session,
+    )
+
+
 @pytest.mark.parametrize("max_chars", [1, 3])
 def test_inspection_is_bounded(
     driver: tuple[_Pool, FetchSession],
@@ -1417,7 +1463,8 @@ def test_corrupt_screenshot_is_not_returned_as_an_image(
 ) -> None:
     pool, session = driver
     pool.chrome.tabs[0].image = "@" + pool.chrome.tabs[0].image
-    with pytest.raises(api.BrowserError, match="Browser screenshot failed"):
+    message = "Browser screenshot failed: invalid image encoding."
+    with pytest.raises(api.BrowserError, match=_whole(message)):
         api.browser("screenshot", tab_id="existing", session=session)
 
 

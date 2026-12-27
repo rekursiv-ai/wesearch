@@ -476,6 +476,62 @@ def _common_actions(session: FetchSession, page: Site) -> None:
     assert time.monotonic() - started < 4
 
 
+_REPAINTED = b"""<title>Repainted</title>
+<body style="margin: 0; background: #ff0000"><div style="height: 50px"></div>
+<button id="go" onclick="document.body.style.background = '#00ff00'">Go</button>
+<input id="slider" type="range" min="0" max="100" value="0" style="width:200px"
+  onchange="document.getElementById('out').textContent = 'released'">
+<p id="out">idle</p></body>"""
+
+
+@pytest.mark.usefixtures("chrome_test_desktop")
+@pytest.mark.parametrize("action", ["screenshot", "drag"])
+def test_an_idle_background_tab_is_drawn_but_never_selected(
+    site: Callable[..., Site],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    action: browser.BrowserAction,
+) -> None:
+    """Chrome stops drawing a background tab once it idles, focus emulation or not.
+
+    Measured, Chrome 159: a screenshot asked sooner waits for one frame, drawn 4 s
+    after the load; asked later, it never returns.
+    """
+    page = site()
+    page.pages["/"] = (200, dict[str, str](), _REPAINTED)
+    monkeypatch.setattr(zendriver, "pinned_host", _loopback_is_public)
+    session = FetchSession(
+        egress=_EGRESS,
+        browser_backend="isolated",
+        profile_dir=tmp_path / "isolated",
+        headless=True,
+    )
+    try:
+        pool = zendriver.get_browser_pool(session)
+        chrome = pool.run(pool.browser(session.profile_dir, headless=True))
+        (front,) = chrome.tabs
+        tab = _tab_id(_opened(session, f"{page.origin}/"))
+        browser.browser("click", tab_id=tab, selector="#go", session=session)
+        time.sleep(6)  # house-ignore[sleep] -- Chrome signals no end to drawing.
+        result = browser.browser(
+            action,
+            tab_id=tab,
+            selector="#slider" if action == "drag" else "",
+            dx=60 if action == "drag" else 0,
+            timeout_sec=5,
+            session=session,
+        )
+        if action == "screenshot":
+            assert _first_pixel(result.screenshot) == (0, 255, 0)
+        else:
+            assert "released" in result.text
+        # Only a window's selected tab reads visible, so this one still is.
+        shown = pool.run(front.evaluate("document.visibilityState"), timeout_sec=5)
+        assert cast(object, shown) == "visible"
+    finally:
+        session.close()
+
+
 _UNPAINTED = b"""<title>Unpainted</title>
 <button id="go" style="opacity: 0" onclick="window.clicks = (window.clicks || 0) + 1">
 Go</button>"""
