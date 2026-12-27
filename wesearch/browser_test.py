@@ -228,12 +228,19 @@ class _Connection:
 
     def __init__(self, browser: _Browser) -> None:
         self._browser = browser
+        self.created: list[dict[str, object]] = []
 
     async def send(
         self,
         command: Generator[dict[str, object], object, object],
-    ) -> list[target.TargetInfo]:
-        assert next(command)["method"] == "Target.getTargets"
+    ) -> list[target.TargetInfo] | target.TargetID:
+        payload = next(command)
+        if payload["method"] == "Target.createTarget":
+            params = from_plain(payload["params"], dict[str, object])
+            self.created.append(params)
+            tab = await self._browser.get(from_plain(params["url"], str), new_tab=True)
+            return target.TargetID(tab.target_id)
+        assert payload["method"] == "Target.getTargets"
         return [
             target.TargetInfo(
                 target_id=target.TargetID(tab.target_id),
@@ -729,6 +736,10 @@ def test_open_marks_the_tab_as_an_agents(driver: tuple[_Pool, FetchSession]) -> 
     pool, session = driver
     api.browser("open", url="https://example.com/signup", session=session)
     assert pool.chrome.opened == ["about:blank#wesearch-agent"]
+    assert pool.chrome.connection is not None
+    assert pool.chrome.connection.created == [
+        {"url": "about:blank#wesearch-agent", "background": True},
+    ]
 
 
 @pytest.mark.parametrize("action", ["open", "navigate"])

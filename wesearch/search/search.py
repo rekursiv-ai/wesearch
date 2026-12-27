@@ -3,9 +3,9 @@
 A named backend is used alone. When none is given, a non-general
 ``categories`` selects ``searxng`` -- the only backend that serves result tabs
 -- and anything else walks ``custom_types.DEFAULT_SEARCH_CHAIN`` in order,
-returning the first non-empty answer. A backend that fails, is cooling down
-after a block, or lacks its configuration (key, URL) hands over to the next;
-only when every one fails does the caller see an error, naming each. A
+returning the first non-empty answer. If no backend has hits, an empty list
+means every backend returned empty. Otherwise the error distinguishes a
+partial failure from a complete outage and names each outcome. A
 category named ALONGSIDE a backend that cannot serve it raises rather than
 overriding the stated choice. Every answer passes through the host-wide cache
 (:mod:`.cache`). The overloads exist so a ``categories`` argument narrows the
@@ -205,7 +205,7 @@ def search(
     Raises:
       BotDetectionError: When a NAMED backend was bot-blocked; it carries the
         recovery guidance.
-      SearchError: When the named backend, or every backend in the chain, failed.
+      SearchError: When no backend returned hits and at least one failed.
 
     """
     if num_results < 0:
@@ -237,6 +237,7 @@ def search(
     if unknown:
         raise ValueError(f"Unknown backend: {unknown[0]!r}")
     failures: list[str] = []
+    empty = 0
     for name in chain:
         try:
             results = cached_search(
@@ -273,10 +274,14 @@ def search(
                 raise SearchError(f"{name} search failed: {e}") from e
             failures.append(f"{name}: {e}")
             continue
-        if results or name == chain[-1]:
+        if results:
             return results
+        empty += 1
         failures.append(f"{name}: no results")
-    raise SearchError(f"every search backend failed: {'; '.join(failures)}")
+    if empty == len(chain):
+        return list[SearxngResult]()
+    reason = "partial search failure" if empty else "every search backend failed"
+    raise SearchError(f"{reason}: {'; '.join(failures)}")
 
 
 def _runners(
