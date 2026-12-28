@@ -512,24 +512,68 @@ def test_an_idle_background_tab_is_drawn_but_never_selected(
         (front,) = chrome.tabs
         tab = _tab_id(_opened(session, f"{page.origin}/"))
         browser.browser("click", tab_id=tab, selector="#go", session=session)
-        time.sleep(6)  # house-ignore[sleep] -- Chrome signals no end to drawing.
-        result = browser.browser(
-            action,
-            tab_id=tab,
-            selector="#slider" if action == "drag" else "",
-            dx=60 if action == "drag" else 0,
-            timeout_sec=5,
-            session=session,
-        )
-        if action == "screenshot":
-            assert _first_pixel(result.screenshot) == (0, 255, 0)
-        else:
-            assert "released" in result.text
+        _act_once_idle(session, tab, action)
         # Only a window's selected tab reads visible, so this one still is.
         shown = pool.run(front.evaluate("document.visibilityState"), timeout_sec=5)
         assert cast(object, shown) == "visible"
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("action", ["screenshot", "drag"])
+def test_a_tab_the_user_left_is_drawn_but_never_selected(
+    chrome_profile: Callable[[str], ChromeProfile],
+    site: Callable[..., Site],
+    sessions: Callable[..., FetchSession],
+    action: browser.BrowserAction,
+) -> None:
+    profile = chrome_profile("a")
+    page = site()
+    page.pages["/"] = (200, dict[str, str](), _REPAINTED)
+    mine = f"{page.origin}/mine"
+    profile.tab(mine)
+    session = sessions(profile.connect("A"))
+    profile.allow(session, page.origin)
+    tab = _tab_id(_opened(session, f"{page.origin}/"))
+    browser.browser("click", tab_id=tab, selector="#go", session=session)
+    for url in (f"{page.origin}/", mine):
+        chosen = _tab_id_at(profile, url)
+        profile.in_extension(
+            f"chrome.tabs.update({chosen}, {{active: true}}).then(() => 1)",
+        )
+    user = profile.attach(mine)
+    visible = "document.visibilityState === 'visible'"
+    profile.wait(lambda: profile.evaluate(user, visible) is True)
+    profile.evaluate(
+        user,
+        "window.left = []; onblur = () => left.push('blur');"
+        " document.onvisibilitychange = () => left.push(document.visibilityState); 1",
+    )
+    _act_once_idle(session, tab, action)
+    assert profile.evaluate(user, "left") == []
+    active = "chrome.tabs.query({active: true}).then(t => t.map(x => x.url))"
+    assert profile.in_extension(active) == [mine]
+
+
+def _act_once_idle(
+    session: FetchSession,
+    tab: str,
+    action: browser.BrowserAction,
+) -> None:
+    """Run ``action`` once Chrome stopped drawing the ``_REPAINTED`` page; check it."""
+    time.sleep(6)  # house-ignore[sleep] -- Chrome signals no end to drawing.
+    result = browser.browser(
+        action,
+        tab_id=tab,
+        selector="#slider" if action == "drag" else "",
+        dx=60 if action == "drag" else 0,
+        timeout_sec=5,
+        session=session,
+    )
+    if action == "screenshot":
+        assert _first_pixel(result.screenshot) == (0, 255, 0)
+    else:
+        assert "released" in result.text
 
 
 _UNPAINTED = b"""<title>Unpainted</title>

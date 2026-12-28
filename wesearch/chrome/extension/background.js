@@ -352,11 +352,11 @@ async function dispatch(id, op, params) {
     case "tab.input":
       return await input(session, params);
     case "tab.drag":
-      return await drag(session, params);
+      return await drawn(session, params, drag);
     case "tab.ready":
       return await settle(session, params);
     case "tab.screenshot":
-      return await screenshot(session, params);
+      return await drawn(session, params, screenshot);
     case "tab.close":
       return await closeTab(session, params);
     case "workflow":
@@ -1122,6 +1122,20 @@ async function input(session, params) {
     entry,
   );
   return {};
+}
+
+// Chrome presents no frame of an idle tab the user is not on, and a screenshot or
+// a held drag waits on one (measured, Chrome 159). A screencast has Chrome present
+// them; selecting the tab would too, in front of the user.
+async function drawn(session, params, action) {
+  const entry = entryOf(session, params.tab);
+  await attach(entry);
+  await send(entry, "Page.startScreencast", { format: "jpeg" });
+  try {
+    return await action(session, params);
+  } finally {
+    await send(entry, "Page.stopScreencast").catch(() => {});
+  }
 }
 
 // Chrome hands a native HTML5 drag to the interception and then drops later
